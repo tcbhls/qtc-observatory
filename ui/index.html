@@ -18,7 +18,7 @@
         </div>
         <div class="brand-title-wrap">
           <h1>QTC 观测中心</h1>
-          <span class="ver-tag">v1.4</span>
+          <span class="ver-tag">v1.5</span>
         </div>
         <span class="divider-v"></span>
         <div id="liveStreamBadge" class="live-status" title="只读旁路监听中：0 Prompt 注入、0 执行拦截，改名或新增步进均秒级同步">
@@ -337,13 +337,14 @@
             <table class="clean-table" id="projectsTable">
               <thead>
                 <tr>
-                  <th style="min-width:250px">对话名称 &amp; 首句摘要</th>
+                  <th style="min-width:245px">对话名称 &amp; 工作区摘要</th>
                   <th>平台 / 角色</th>
                   <th>主力模型</th>
                   <th class="num">轮数 (主+子)</th>
+                  <th style="min-width:175px">上下文水位 (当前 / 峰值)</th>
                   <th class="num">耗时 / 总额度</th>
                   <th class="num">耗用率</th>
-                  <th style="min-width:340px">完成质量 Q_task &amp; 评分证据明细</th>
+                  <th style="min-width:320px">完成质量 Q_task &amp; 评分证据明细</th>
                 </tr>
               </thead>
               <tbody></tbody>
@@ -352,6 +353,26 @@
         </div>
       </section>
     </main>
+
+    <!-- 侧滑式「对话上下文实时透视抽屉」 (点击任意对话名称或[透视上下文]按钮即刻滑出) -->
+    <div id="ctxDrawerOverlay" class="ctx-overlay hidden" aria-hidden="true">
+      <aside id="ctxDrawerPanel" class="ctx-drawer" role="dialog" aria-label="对话上下文实时透视">
+        <header class="ctx-drawer-head">
+          <div class="ctx-head-main">
+            <div id="ctxHeadTitleRow" class="conv-title-row"></div>
+            <div id="ctxHeadLineage" class="ctx-lineage-bar"></div>
+          </div>
+          <div class="btn-row">
+            <button id="btnRefreshCtx" class="btn ghost sm" title="立即重新读取该对话最新落盘上下文">刷新上下文</button>
+            <button id="btnCloseCtx" class="btn sm">关闭 (Esc)</button>
+          </div>
+        </header>
+
+        <div id="ctxDrawerBody" class="ctx-drawer-body">
+          <!-- 动态渲染：四维上下文水位卡 + 物理构成条 + 逐轮上下文锯齿曲线 + 关联文件/暴涨热源 + 对话消息实况流 -->
+        </div>
+      </aside>
+    </div>
   </div>
   <script>/*__INLINE_JS__*/</script>
 </body>

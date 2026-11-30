@@ -1,8 +1,8 @@
 {
   "name": "qtc-observatory",
   "displayName": "QTC Observatory（跨Agent实时任务监测与自修正研究台）",
-  "description": "100% 零干扰旁路实时监测本地所有 AI Agent 的任务完成质量(Q_task，基于 62 分中性基准与五维客观证据累积准则)、时间成本(T)与额度耗用率(C_dot)；精准区分无反馈沉默结案与验证落库卓越交付，抓捕捡芝麻丢西瓜与降质行为。",
-  "version": "1.4.0",
+  "description": "100% 零干扰旁路实时监测本地所有 AI Agent 的任务完成质量(Q_task)、时间成本(T)、额度耗用率(C_dot)与逐轮对话上下文(Context Watermark & Live Transcript)；支持点开任意会话实时透视上下文爬升曲线、工作区文件与消息脉络。",
+  "version": "1.5.0",
   "license": "MIT",
   "repository": "https://github.com/tcbhls/qtc-observatory",
   "logo": "assets/logo.svg",

@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 const HOME = homedir();
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const WIN_PATH_RE = /(?<![a-zA-Z0-9\\])[c-zC-Z]:\\(?:[^\\/:*?"<>|\r\n]+\\?){1,6}/g;
@@ -285,11 +285,13 @@ function normalizeProjectKey(cwd = '', candidatePaths = []) {
       const idx = p.lastIndexOf('/');
       if (idx > 2) p = p.slice(0, idx);
     }
-    // 排除系统临时/日志目录
+    // 排除系统临时/日志目录与通用默认落盘根目录（保留其下级具体子项目目录）
     if (p.includes('/.gemini/') || p.includes('/appdata/') || p.includes('/.dsh/sessions')) return '';
     const segs = p.split('/').filter(Boolean);
     if (segs.length >= 4) p = segs.slice(0, 4).join('/');
-    return p.replace(/\/+$/, '');
+    p = p.replace(/\/+$/, '');
+    if (/\/(?:default[-_]?workspace|default|moren|desktop|downloads|documents|temp|tmp)$/i.test(p)) return '';
+    return p;
   }
 
   const counter = new Map();
@@ -622,6 +624,7 @@ export function openObservatoryDb(dataDir) {
       input_tokens INTEGER DEFAULT 0,
       cache_read_tokens INTEGER DEFAULT 0,
       output_tokens INTEGER DEFAULT 0,
+      current_ctx_k REAL DEFAULT 0,
       mean_ctx_k REAL DEFAULT 0,
       max_ctx_k REAL DEFAULT 0,
       token_accuracy TEXT DEFAULT 'exact',
@@ -690,6 +693,7 @@ export function openObservatoryDb(dataDir) {
   if (!cols.has('linked_uids')) db.exec("ALTER TABLE sessions ADD COLUMN linked_uids TEXT DEFAULT '[]'");
   if (!cols.has('display_name')) db.exec("ALTER TABLE sessions ADD COLUMN display_name TEXT DEFAULT ''");
   if (!cols.has('q_breakdown')) db.exec("ALTER TABLE sessions ADD COLUMN q_breakdown TEXT DEFAULT '{}'");
+  if (!cols.has('current_ctx_k')) db.exec('ALTER TABLE sessions ADD COLUMN current_ctx_k REAL DEFAULT 0');
 
   const pCols = new Set(db.prepare('PRAGMA table_info(session_phases)').all().map((c) => c.name));
   if (!pCols.has('b_q_breakdown')) db.exec("ALTER TABLE session_phases ADD COLUMN b_q_breakdown TEXT DEFAULT '{}'");
@@ -1042,6 +1046,10 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
     }
     const st = s.type;
     const ct = String(s.content || '');
+    if (!cwd && ct.includes('Command Working Directory:')) {
+      const mCwd = /Command Working Directory:\s*([^\r\n<]+)/.exec(ct);
+      if (mCwd) cwd = mCwd[1].trim();
+    }
 
     if (st === 'CHECKPOINT') {
       compactions++;
@@ -1240,9 +1248,11 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
     isTrivialProbe,
   });
 
+  const curCtxK = ctxArr.length ? ctxArr[ctxArr.length - 1] / 1000 : 0;
   const meanCtxK = ctxArr.length ? ctxArr.reduce((a, b) => a + b, 0) / ctxArr.length / 1000 : 0;
   const maxCtxK = ctxArr.length ? Math.max(...ctxArr) / 1000 : 0;
-  const projKey = normalizeProjectKey(cwd, pathCandidates);
+  const finalCwd = cwd || extMeta?.workspacePath || '';
+  const projKey = normalizeProjectKey(finalCwd, pathCandidates);
   const { mult: domMult } = resolveModelPricing(domModel, 'antigravity');
 
   const phaseSplit = (!isSub && role === 'execution')
@@ -1261,7 +1271,7 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
     primary_model: domModel,
     started_at: startTs || 0,
     ended_at: endTs || 0,
-    cwd,
+    cwd: finalCwd,
     display_name: extMeta?.displayName || '',
     title: firstUser || `[Subagent] ${cid.slice(0, 8)}`,
     user_turns: userTurns,
@@ -1277,6 +1287,7 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
     input_tokens: inSum,
     cache_read_tokens: caSum,
     output_tokens: ouSum,
+    current_ctx_k: Number(curCtxK.toFixed(2)),
     mean_ctx_k: Number(meanCtxK.toFixed(2)),
     max_ctx_k: Number(maxCtxK.toFixed(2)),
     token_accuracy: 'exact',
@@ -1507,6 +1518,7 @@ function parseDshFile(filePath) {
     isTrivialProbe: role === 'probe' && TRIVIAL_PROBE_RE.test(userTexts[0] || ''),
   });
 
+  const curCtxK = ctxArr.length ? ctxArr[ctxArr.length - 1] / 1000 : 0;
   const meanCtxK = ctxArr.length ? ctxArr.reduce((a, b) => a + b, 0) / ctxArr.length / 1000 : 0;
   const maxCtxK = ctxArr.length ? Math.max(...ctxArr) / 1000 : 0;
 
@@ -1537,6 +1549,7 @@ function parseDshFile(filePath) {
     input_tokens: inSum,
     cache_read_tokens: caSum,
     output_tokens: ouSum,
+    current_ctx_k: Number(curCtxK.toFixed(2)),
     mean_ctx_k: Number(meanCtxK.toFixed(2)),
     max_ctx_k: Number(maxCtxK.toFixed(2)),
     token_accuracy: exactUsageFound ? 'exact' : 'estimated',
@@ -1711,6 +1724,7 @@ function parseClaudeFile(filePath) {
     endedAtSec: endTs || 0,
   });
 
+  const curCtxK = ctxArr.length ? ctxArr[ctxArr.length - 1] / 1000 : 0;
   const meanCtxK = ctxArr.length ? ctxArr.reduce((a, b) => a + b, 0) / ctxArr.length / 1000 : 0;
   const maxCtxK = ctxArr.length ? Math.max(...ctxArr) / 1000 : 0;
 
@@ -1741,6 +1755,7 @@ function parseClaudeFile(filePath) {
     input_tokens: inSum,
     cache_read_tokens: caSum,
     output_tokens: ouSum,
+    current_ctx_k: Number(curCtxK.toFixed(2)),
     mean_ctx_k: Number(meanCtxK.toFixed(2)),
     max_ctx_k: Number(maxCtxK.toFixed(2)),
     token_accuracy: 'exact',
@@ -1900,6 +1915,7 @@ function parseCodexFile(filePath) {
 
   const wallSec = startTs && endTs && endTs > startTs ? Math.min(3600, endTs - startTs) : 10;
   const totalSec = durationSec > 0 ? durationSec : wallSec;
+  const curCtxK = ctxArr.length ? ctxArr[ctxArr.length - 1] / 1000 : 0;
   const meanCtxK = ctxArr.length ? ctxArr.reduce((a, b) => a + b, 0) / ctxArr.length / 1000 : 0;
   const maxCtxK = ctxArr.length ? Math.max(...ctxArr) / 1000 : 0;
 
@@ -1930,6 +1946,7 @@ function parseCodexFile(filePath) {
     input_tokens: finalIn,
     cache_read_tokens: finalCa,
     output_tokens: finalOu,
+    current_ctx_k: Number(curCtxK.toFixed(2)),
     mean_ctx_k: Number(meanCtxK.toFixed(2)),
     max_ctx_k: Number(maxCtxK.toFixed(2)),
     token_accuracy: 'exact',
@@ -1978,6 +1995,7 @@ function parseCustomDropinFile(filePath) {
         input_tokens: Number(o.input_tokens || 0),
         cache_read_tokens: Number(o.cache_read_tokens || 0),
         output_tokens: Number(o.output_tokens || 0),
+        current_ctx_k: Number(o.current_ctx_k || o.max_ctx_k || 0),
         mean_ctx_k: Number(o.mean_ctx_k || 0),
         max_ctx_k: Number(o.max_ctx_k || 0),
         token_accuracy: o.token_accuracy || 'exact',
@@ -2049,20 +2067,21 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       domain, primary_model, model_tier, model_mult, started_at, ended_at, cwd, display_name, title,
       user_turns, neg_feedback_turns, planner_turns, tool_calls, single_tool_turns,
       cmd_total, cmd_failed, file_edits, image_reads, compactions, input_tokens, cache_read_tokens, output_tokens,
-      mean_ctx_k, max_ctx_k, token_accuracy, raw_cost_units, weighted_cost_units, cache_tax_share,
+      current_ctx_k, mean_ctx_k, max_ctx_k, token_accuracy, raw_cost_units, weighted_cost_units, cache_tax_share,
       llm_infer_sec, sync_tool_sec, bg_wait_sec, exec_time_min, workload_score, q_objective, q_breakdown, source_path, sub_ref_ids
     ) VALUES (
       $session_uid, $platform, $raw_id, $parent_uid, $is_subagent, $session_role, $project_key, $linked_uids,
       $domain, $primary_model, $model_tier, $model_mult, $started_at, $ended_at, $cwd, $display_name, $title,
       $user_turns, $neg_feedback_turns, $planner_turns, $tool_calls, $single_tool_turns,
       $cmd_total, $cmd_failed, $file_edits, $image_reads, $compactions, $input_tokens, $cache_read_tokens, $output_tokens,
-      $mean_ctx_k, $max_ctx_k, $token_accuracy, $raw_cost_units, $weighted_cost_units, $cache_tax_share,
+      $current_ctx_k, $mean_ctx_k, $max_ctx_k, $token_accuracy, $raw_cost_units, $weighted_cost_units, $cache_tax_share,
       $llm_infer_sec, $sync_tool_sec, $bg_wait_sec, $exec_time_min, $workload_score, $q_objective, $q_breakdown, $source_path, $sub_ref_ids
     ) ON CONFLICT(session_uid) DO UPDATE SET
       parent_uid = CASE WHEN excluded.parent_uid != '' THEN excluded.parent_uid ELSE sessions.parent_uid END,
       is_subagent = MAX(sessions.is_subagent, excluded.is_subagent),
       session_role = CASE WHEN MAX(sessions.is_subagent, excluded.is_subagent) = 1 THEN 'subagent' ELSE excluded.session_role END,
-      project_key = CASE WHEN excluded.project_key != '' THEN excluded.project_key ELSE sessions.project_key END,
+      project_key = excluded.project_key,
+      cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
       linked_uids = excluded.linked_uids,
       domain = excluded.domain,
       primary_model = excluded.primary_model,
@@ -2085,6 +2104,7 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       input_tokens = excluded.input_tokens,
       cache_read_tokens = excluded.cache_read_tokens,
       output_tokens = excluded.output_tokens,
+      current_ctx_k = excluded.current_ctx_k,
       mean_ctx_k = excluded.mean_ctx_k,
       max_ctx_k = excluded.max_ctx_k,
       token_accuracy = excluded.token_accuracy,

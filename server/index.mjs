@@ -28,6 +28,7 @@ import {
   exportObservatoryCsv,
   simulateAgentPolicy,
 } from './analytics.mjs';
+import { inspectSessionContext } from './context_inspector.mjs';
 import { createRealtimeAgentWatcher } from './watcher.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -246,6 +247,14 @@ export function startLocalWebMirror(port = WEB_PORT, keepAliveRef = false) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/context') {
+      safeRealtimeSync('http-context', false);
+      const uid = url.searchParams.get('uid') || '';
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(inspectSessionContext(db, uid)));
+      return;
+    }
+
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
@@ -277,6 +286,10 @@ export function startLocalWebMirror(port = WEB_PORT, keepAliveRef = false) {
         } else if (req.method === 'POST' && url.pathname === '/api/export') {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(exportObservatoryCsv(db, DATA_DIR)));
+        } else if (req.method === 'POST' && url.pathname === '/api/context') {
+          safeRealtimeSync('http-context-post', false);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(inspectSessionContext(db, String(payload.session_uid || ''))));
         } else if (req.method === 'POST' && url.pathname === '/api/ingest') {
           mkdirSync(join(DATA_DIR, 'dropin'), { recursive: true });
           const dropFile = join(DATA_DIR, 'dropin', 'http_ingest.jsonl');
@@ -317,7 +330,7 @@ if (IS_DAEMON) {
 
   const server = new McpServer({
     name: 'qtc-observatory',
-    version: '1.4.0',
+    version: '1.5.0',
   });
 
   registerAppResource(
@@ -368,7 +381,7 @@ if (IS_DAEMON) {
         content: [
           {
             type: 'text',
-            text: `已打开 QTC 跨Agent实时监测台 v1.1.0（当前实时监听 ${agentWatcher.watchedCount} 个日志源，收录 ${payload.kpis.total_sessions} 个真实会话，本地流式大屏 http://127.0.0.1:${WEB_PORT}）。`,
+            text: `已打开 QTC 跨Agent实时监测台 v1.5.0（当前实时监听 ${agentWatcher.watchedCount} 个日志源，收录 ${payload.kpis.total_sessions} 个真实会话，支持逐轮对话上下文实时透视，本地流式大屏 http://127.0.0.1:${WEB_PORT}）。`,
           },
         ],
         structuredContent: payload,
@@ -496,6 +509,23 @@ if (IS_DAEMON) {
       content: [{ type: 'text', text: 'exported' }],
       structuredContent: exportObservatoryCsv(db, DATA_DIR),
     })
+  );
+
+  registerAppTool(
+    server,
+    'qtc_get_session_context',
+    {
+      title: '按需只读透视指定会话的逐轮上下文水位、关联工作区文件与对话实况流',
+      inputSchema: { session_uid: z.string() },
+      _meta: APP_ONLY_META,
+    },
+    async ({ session_uid }) => {
+      safeRealtimeSync('app-context', false);
+      return {
+        content: [{ type: 'text', text: 'ctx' }],
+        structuredContent: inspectSessionContext(db, session_uid),
+      };
+    }
   );
 
   const transport = new StdioServerTransport();

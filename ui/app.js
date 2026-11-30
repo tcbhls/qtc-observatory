@@ -12,6 +12,10 @@ let currentDataVersion = 0;
 let sseConnection = null;
 let appPollTimer = null;
 let selectableUnits = [];
+let activeCtxUid = null;
+let currentCtxData = null;
+let ctxStreamFilter = 'all';
+let ctxSearchKw = '';
 
 const PLATFORM_COLORS = {
   antigravity: '#38bdf8',
@@ -107,6 +111,7 @@ async function callBackend(action, payload = {}) {
       rate: 'qtc_rate_session',
       simulate: 'qtc_simulate_policy',
       export: 'qtc_export_csv',
+      context: 'qtc_get_session_context',
     };
     const res = await mcpApp.callServerTool({
       name: toolMap[action],
@@ -121,6 +126,10 @@ async function callBackend(action, payload = {}) {
   if (action === 'dashboard') {
     const q = payload.platform ? `?platform=${encodeURIComponent(payload.platform)}` : '';
     const r = await fetch(`/api/dashboard${q}`);
+    return await r.json();
+  }
+  if (action === 'context') {
+    const r = await fetch(`/api/context?uid=${encodeURIComponent(payload.session_uid || '')}`);
     return await r.json();
   }
   const r = await fetch(`/api/${action}`, {
@@ -154,14 +163,20 @@ function renderLivePulseStrip(data) {
 
   strip.innerHTML = `
     <span class="rail-label">正在活跃 (${actives.length})</span>
-    ${actives.map((s) => `
-      <div class="live-card" title="${escapeHtml(s.display_name)}&#10;首句摘要: ${escapeHtml(s.title)}">
-        ${platPill(s.platform)}
-        <span class="conv-name">${escapeHtml(s.display_name)}</span>
-        ${idChipHtml(s.session_uid)}
-        <span class="live-metrics">${s.turns}轮 · ${s.ctx_k}k · <strong class="text-accent">${s.cost_u}U</strong> · <span class="text-good">${s.seconds_ago < 60 ? `${s.seconds_ago}s前` : `${Math.round(s.seconds_ago / 60)}m前`}</span></span>
-      </div>
-    `).join('')}
+    ${actives.map((s) => {
+      const curK = Number(s.current_ctx_k ?? s.ctx_k ?? 0);
+      const maxK = Number(s.ctx_k ?? 0);
+      const ctxTxt = Math.abs(curK - maxK) >= 5 ? `当前 ${curK}k / 峰 ${maxK}k` : `Ctx ${curK}k`;
+      return `
+        <div class="live-card" title="点击透视实时对话上下文&#10;工作区: ${escapeHtml(s.cwd || '未记录')}&#10;首句: ${escapeHtml(s.title)}">
+          ${platPill(s.platform)}
+          <span class="conv-name conv-clickable" data-open-ctx="${escapeHtml(s.session_uid)}">${escapeHtml(s.display_name)}</span>
+          ${idChipHtml(s.session_uid)}
+          <span class="live-metrics">${s.turns}轮 · <strong>${ctxTxt}</strong>${s.compactions ? ` <span class="text-bad">✂️${s.compactions}</span>` : ''} · <strong class="text-accent">${s.cost_u}U</strong> · <span class="text-good">${s.seconds_ago < 60 ? `${s.seconds_ago}s前` : `${Math.round(s.seconds_ago / 60)}m前`}</span></span>
+          <button class="ctx-btn" data-open-ctx="${escapeHtml(s.session_uid)}">上下文</button>
+        </div>
+      `;
+    }).join('')}
   `;
 }
 
@@ -658,8 +673,8 @@ function renderCounterfactualTable(data) {
     const cleanVerdict = cp.verdict_label.replace(/^[🟢🟠🔴]\s*/, '');
 
     const titleHeader = isCross
-      ? `<span class="conv-title-text">${escapeHtml(cp.base_display_name)}</span> <span style="color:var(--fg-muted)">→</span> <span class="conv-title-text">${escapeHtml(cp.display_name)}</span>`
-      : `<span class="conv-title-text">${escapeHtml(cp.display_name)}</span>`;
+      ? `<span class="conv-title-text conv-clickable" data-open-ctx="${escapeHtml(cp.base.uid)}">${escapeHtml(cp.base_display_name)}</span> <span style="color:var(--fg-muted)">→</span> <span class="conv-title-text conv-clickable" data-open-ctx="${escapeHtml(cp.target.uid)}">${escapeHtml(cp.display_name)}</span>`
+      : `<span class="conv-title-text conv-clickable" data-open-ctx="${escapeHtml(cp.target.uid)}">${escapeHtml(cp.display_name)}</span>`;
 
     return `
       <tr>
@@ -669,6 +684,7 @@ function renderCounterfactualTable(data) {
               ${platPill(cp.platform)}
               ${titleHeader}
               ${idChipHtml(cp.target.uid)}
+              <button class="ctx-btn" data-open-ctx="${escapeHtml(cp.target.uid)}">透视上下文</button>
             </div>
             <div class="conv-sub-meta">${escapeHtml(cp.comparison_scope)}</div>
             <div class="pair-steps">
@@ -735,6 +751,27 @@ function renderPrescriptions(data) {
   `;
 }
 
+function renderCtxMeterCell(p) {
+  const curK = Number(p.current_ctx_k ?? p.max_ctx_k ?? 0);
+  const maxK = Number(p.max_ctx_k ?? 0);
+  const pct = Math.min(100, Math.max(4, (maxK / 220.0) * 100));
+  const barColor = maxK >= 165 || p.compactions > 0 ? '#f43f5e' : maxK >= 95 ? '#f59e0b' : '#10b981';
+  const cachePct = Math.round((p.cache_tax_share || 0) * 100);
+  return `
+    <div class="ctx-meter-cell">
+      <div class="ctx-meter-top">
+        <span><strong>${curK}k</strong> <span style="color:var(--fg-muted)">/ 峰 ${maxK}k</span></span>
+        <button class="ctx-btn" data-open-ctx="${escapeHtml(p.session_uid)}">透视</button>
+      </div>
+      <div class="ctx-bar-bg"><div class="ctx-bar-fill" style="width:${pct.toFixed(1)}%;background:${barColor}"></div></div>
+      <div style="font-size:10.5px;color:var(--fg-muted);display:flex;justify-content:space-between">
+        <span>均 ${p.mean_ctx_k}k · 缓存税 ${cachePct}%</span>
+        ${p.compactions > 0 ? `<span class="text-bad" style="font-weight:600">✂️ ${p.compactions}次压缩</span>` : `<span>0压缩</span>`}
+      </div>
+    </div>
+  `;
+}
+
 function renderSamplesTable(data) {
   const kw = (document.getElementById('searchBox')?.value || '').trim().toLowerCase();
   const roleVal = document.getElementById('roleFilter')?.value || 'all';
@@ -751,27 +788,29 @@ function renderSamplesTable(data) {
     }
     if (!kw) return true;
     const evTxt = (p.q_breakdown?.items || []).map((x) => x.tag).join(' ');
-    return `${p.display_name} ${p.title} ${p.session_uid} ${p.platform} ${p.primary_model} ${p.domain} ${p.project_key} ${p.q_tier_label} ${evTxt}`.toLowerCase().includes(kw);
+    return `${p.display_name} ${p.title} ${p.session_uid} ${p.platform} ${p.primary_model} ${p.domain} ${p.project_key} ${p.cwd || ''} ${p.q_tier_label} ${evTxt}`.toLowerCase().includes(kw);
   });
 
   const tbody = document.querySelector('#projectsTable tbody');
   tbody.innerHTML = rows.slice(0, 160).map((p) => {
     const showPreview = p.title && p.title !== p.display_name;
+    const wsShow = p.cwd || p.project_key || '';
     return `
       <tr>
         <td>
           <div class="conv-identity">
             <div class="conv-title-row">
-              <span class="conv-title-text">${escapeHtml(p.display_name)}</span>
+              <span class="conv-title-text conv-clickable" data-open-ctx="${escapeHtml(p.session_uid)}" title="点击打开该对话的上下文实时透视抽屉">${escapeHtml(p.display_name)}</span>
               ${idChipHtml(p.session_uid)}
             </div>
-            ${showPreview ? `<div class="conv-sub-meta" title="${escapeHtml(p.title)}">首句: ${escapeHtml(p.title.slice(0, 56))}${p.title.length > 56 ? '…' : ''}</div>` : ''}
-            ${p.project_key ? `<div class="conv-sub-meta" style="color:var(--accent)">📁 ${escapeHtml(p.project_key)}</div>` : ''}
+            ${showPreview ? `<div class="conv-sub-meta" title="${escapeHtml(p.title)}">首句: ${escapeHtml(p.title.slice(0, 54))}${p.title.length > 54 ? '…' : ''}</div>` : ''}
+            ${wsShow ? `<div class="conv-sub-meta" style="color:var(--accent)">📁 ${escapeHtml(wsShow)}</div>` : ''}
           </div>
         </td>
         <td>${platPill(p.platform)}<div style="margin-top:4px">${rolePill(p.session_role)}</div></td>
         <td><code style="font-size:11px">${escapeHtml(p.primary_model.slice(0, 24))}</code></td>
         <td class="num">${p.root_turns}${p.sub_turns ? ` <span style="color:var(--fg-muted)">+${p.sub_turns} (${p.sub_count}子)</span>` : ''}</td>
+        <td>${renderCtxMeterCell(p)}</td>
         <td class="num"><div>${p.T_min}m</div><div style="margin-top:2px"><strong>${p.C_units} U</strong></div></td>
         <td class="num"><code>${p.burn_uh} U/h</code></td>
         <td>
@@ -806,6 +845,383 @@ function renderSamplesTable(data) {
       }
     });
   });
+}
+
+function formatTsShort(sec = 0) {
+  if (!sec) return '';
+  try {
+    return new Date(sec * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+  } catch {
+    return '';
+  }
+}
+
+async function openContextDrawer(sessionUid, silentRefresh = false) {
+  if (!sessionUid) return;
+  activeCtxUid = sessionUid;
+  const overlay = document.getElementById('ctxDrawerOverlay');
+  const bodyEl = document.getElementById('ctxDrawerBody');
+  overlay.classList.remove('hidden');
+  if (!silentRefresh) {
+    ctxStreamFilter = 'all';
+    ctxSearchKw = '';
+    bodyEl.innerHTML = `<div style="padding:36px;text-align:center;color:var(--fg-secondary)">正在只读解析对话上下文轨迹与消息脉络…</div>`;
+  }
+  const res = await callBackend('context', { session_uid: sessionUid });
+  if (activeCtxUid !== sessionUid) return;
+  if (!res || !res.ok) {
+    bodyEl.innerHTML = `<div style="padding:36px;text-align:center;color:var(--rose)">无法读取该会话上下文: ${escapeHtml(res?.error || '未知错误')}</div>`;
+    return;
+  }
+  currentCtxData = res;
+  renderContextDrawer(res, silentRefresh);
+}
+
+function closeContextDrawer() {
+  activeCtxUid = null;
+  document.getElementById('ctxDrawerOverlay')?.classList.add('hidden');
+}
+
+function renderCtxTrajectorySvg(res) {
+  const svg = document.getElementById('ctxTrajSvg');
+  const tip = document.getElementById('ctxTrajTip');
+  if (!svg) return;
+  const pts = res.trajectory || [];
+  const W = 880, H = 210;
+  const pad = { l: 54, r: 22, t: 18, b: 32 };
+  const plotW = W - pad.l - pad.r;
+  const plotH = H - pad.t - pad.b;
+
+  if (pts.length < 2) {
+    const singleK = pts[0]?.ctx_k ?? res.session.current_ctx_k ?? 0;
+    svg.innerHTML = `<rect x="0" y="0" width="${W}" height="${H}" fill="#080c14" rx="8"/><text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#94a3b8" font-size="12">单轮会话上下文水位: ${singleK}k Tokens（满 2 轮后自动绘制锯齿爬升曲线）</text>`;
+    return;
+  }
+
+  const maxTurn = Math.max(...pts.map((p) => p.turn), 2);
+  const minTurn = Math.min(...pts.map((p) => p.turn), 1);
+  const maxY = Math.max(120, ...pts.map((p) => p.ctx_k)) * 1.08;
+  const sx = (t) => pad.l + ((t - minTurn) / Math.max(1, maxTurn - minTurn)) * plotW;
+  const sy = (k) => pad.t + plotH - (k / maxY) * plotH;
+
+  let out = `<defs>
+    <linearGradient id="ctxAreaGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>`;
+  out += `<rect x="0" y="0" width="${W}" height="${H}" fill="#080c14" rx="8"/>`;
+
+  for (let i = 0; i <= 4; i++) {
+    const yVal = (maxY * i) / 4;
+    const py = sy(yVal);
+    out += `<line x1="${pad.l}" y1="${py}" x2="${pad.l + plotW}" y2="${py}" stroke="rgba(148,163,184,0.1)" stroke-width="1"/>`;
+    out += `<text x="${pad.l - 7}" y="${py + 4}" text-anchor="end" fill="#64748b" font-size="10.5">${Math.round(yVal)}k</text>`;
+  }
+
+  // 105k 推荐切窗口水位线
+  if (maxY >= 110) {
+    const y105 = sy(105);
+    out += `<line x1="${pad.l}" y1="${y105}" x2="${pad.l + plotW}" y2="${y105}" stroke="#f59e0b" stroke-dasharray="5 4" stroke-width="1.4"/>`;
+    out += `<text x="${pad.l + 8}" y="${y105 - 5}" fill="#fbbf24" font-size="10.5" font-weight="600">105k 建议切窗警戒水位</text>`;
+  }
+
+  // 压缩断崖竖线
+  for (const cp of (res.hotspots?.compactions || [])) {
+    const px = sx(Math.max(minTurn, cp.after_turn));
+    out += `<line x1="${px}" y1="${pad.t}" x2="${px}" y2="${pad.t + plotH}" stroke="#f43f5e" stroke-dasharray="4 3" stroke-width="1.8"/>`;
+    out += `<text x="${px + 4}" y="${pad.t + 13}" fill="#fb7185" font-size="10" font-weight="600">✂️压缩(-${cp.dropped_k}k)</text>`;
+  }
+
+  const linePts = pts.map((p) => `${sx(p.turn).toFixed(1)},${sy(p.ctx_k).toFixed(1)}`).join(' ');
+  const areaPts = `${sx(pts[0].turn).toFixed(1)},${(pad.t + plotH).toFixed(1)} ${linePts} ${sx(pts[pts.length - 1].turn).toFixed(1)},${(pad.t + plotH).toFixed(1)}`;
+  out += `<polygon points="${areaPts}" fill="url(#ctxAreaGrad)"/>`;
+  out += `<polyline points="${linePts}" fill="none" stroke="#38bdf8" stroke-width="2.2"/>`;
+
+  pts.forEach((p, idx) => {
+    const isSpike = p.turn > 1 && p.delta_k >= 10.0;
+    const isComp = p.is_post_compact;
+    const r = isSpike || isComp ? 4.8 : (pts.length > 90 ? 2.6 : 3.6);
+    const fill = isComp ? '#10b981' : isSpike ? '#f43f5e' : '#38bdf8';
+    out += `<circle class="ctx-pt" data-idx="${idx}" cx="${sx(p.turn).toFixed(1)}" cy="${sy(p.ctx_k).toFixed(1)}" r="${r}" fill="${fill}" stroke="#080c14" stroke-width="1" style="cursor:pointer"/>`;
+  });
+
+  out += `<text x="${pad.l}" y="${H - 8}" fill="#64748b" font-size="10.5">第 ${minTurn} 轮</text>`;
+  out += `<text x="${pad.l + plotW / 2}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="11">推理轮次 (点击曲线上任意圆点可直接定位到下方对应对话轮次 · 红点=单步暴涨≥10k)</text>`;
+  out += `<text x="${pad.l + plotW}" y="${H - 8}" text-anchor="end" fill="#64748b" font-size="10.5">第 ${maxTurn} 轮</text>`;
+
+  svg.innerHTML = out;
+
+  svg.querySelectorAll('.ctx-pt').forEach((c) => {
+    c.addEventListener('mouseenter', (ev) => {
+      const p = pts[Number(c.getAttribute('data-idx'))];
+      if (!p || !tip) return;
+      tip.innerHTML = `
+        <div style="font-weight:700">第 ${p.turn} 轮 · 上下文 ${p.ctx_k}k (${p.delta_k >= 0 ? '+' : ''}${p.delta_k}k)</div>
+        <div style="color:#94a3b8;font-size:11px;margin-top:2px">输出: ${p.out_k}k · 工具: ${p.tools_cnt}个 · 当步花费: ${p.cost_u}U</div>
+        <div style="color:#38bdf8;font-size:11px;margin-top:2px">来源: ${escapeHtml(p.trigger || '')}</div>
+      `;
+      tip.classList.remove('hidden');
+      const rect = svg.parentElement.getBoundingClientRect();
+      tip.style.left = `${Math.min(rect.width - 280, Math.max(8, ev.clientX - rect.left + 12))}px`;
+      tip.style.top = `${Math.max(8, ev.clientY - rect.top - 18)}px`;
+    });
+    c.addEventListener('mouseleave', () => tip?.classList.add('hidden'));
+    c.addEventListener('click', () => {
+      const p = pts[Number(c.getAttribute('data-idx'))];
+      if (p) jumpToTimelineTurn(p.turn);
+    });
+  });
+}
+
+function jumpToTimelineTurn(turnNum) {
+  if (ctxStreamFilter !== 'all') {
+    ctxStreamFilter = 'all';
+    document.querySelectorAll('#ctxStreamSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.cf === 'all'));
+    renderCtxTimelineStream();
+  }
+  const targetCard = document.querySelector(`#ctxTimelineList [data-turn-card="${turnNum}"]`)
+    || document.querySelector(`#ctxTimelineList [data-turn-near="${turnNum}"]`);
+  if (targetCard) {
+    targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    targetCard.style.outline = '2px solid var(--accent)';
+    setTimeout(() => { targetCard.style.outline = ''; }, 1600);
+  }
+}
+
+function renderCtxTimelineStream() {
+  const listEl = document.getElementById('ctxTimelineList');
+  if (!listEl || !currentCtxData) return;
+  const kw = ctxSearchKw.trim().toLowerCase();
+
+  const items = (currentCtxData.timeline || []).filter((it) => {
+    if (ctxStreamFilter === 'qa') {
+      if (it.kind !== 'user' && !(it.kind === 'assistant' && it.text)) return false;
+    } else if (ctxStreamFilter === 'spike') {
+      if (it.kind !== 'compaction' && Math.abs(it.delta_k || 0) < 8.0) return false;
+    } else if (ctxStreamFilter === 'compact') {
+      if (it.kind !== 'compaction') return false;
+    }
+    if (!kw) return true;
+    const blob = `${it.text || ''} ${it.thinking || ''} ${it.summary || ''} ${(it.tools || []).map((t) => `${t.name} ${t.target}`).join(' ')}`.toLowerCase();
+    return blob.includes(kw);
+  });
+
+  if (!items.length) {
+    listEl.innerHTML = `<div style="padding:22px;text-align:center;color:var(--fg-muted)">当前筛选条件下无匹配的上下文消息片段</div>`;
+    return;
+  }
+
+  listEl.innerHTML = items.map((it) => {
+    if (it.kind === 'user') {
+      return `
+        <div class="tl-card tl-user" data-turn-near="${it.turn_ref || 1}">
+          <div class="tl-head">
+            <div><span class="pill pill-agy">👤 用户输入</span> <span style="color:var(--fg-muted);margin-left:6px">关联第 ${it.turn_ref} 轮 · ${formatTsShort(it.ts)}</span></div>
+            <div>
+              <span class="ev-chip ev-zero">提问前水位 ${it.ctx_at_k || 0}k</span>
+              ${it.sys_inject_k > 0 ? `<span class="ev-chip ev-pos" title="本轮伴随的系统/规则钩子附加文本估算">+系统注入 ${it.sys_inject_k}k</span>` : ''}
+            </div>
+          </div>
+          <div class="tl-body">${escapeHtml(it.text)}</div>
+        </div>
+      `;
+    }
+    if (it.kind === 'compaction') {
+      return `
+        <div class="tl-card tl-compact" data-turn-near="${it.turn_ref || 1}">
+          <div class="tl-head">
+            <div><span class="pill pill-bad">✂️ 上下文失忆压缩截断</span> <span style="color:var(--fg-secondary);margin-left:6px">发生于第 ${it.turn_ref} 轮后 · ${formatTsShort(it.ts)}</span></div>
+            <div><strong class="text-bad">${it.before_k}k → ${it.after_k}k (释放 -${it.dropped_k}k)</strong></div>
+          </div>
+          ${it.summary ? `<div class="tl-think" style="border-left-color:#f43f5e">压缩保留摘要: ${escapeHtml(it.summary)}</div>` : ''}
+        </div>
+      `;
+    }
+    const dk = Number(it.delta_k || 0);
+    const dkCls = dk >= 10 ? 'ev-neg' : dk > 0 ? 'ev-zero' : 'ev-pos';
+    return `
+      <div class="tl-card" data-turn-card="${it.turn}">
+        <div class="tl-head">
+          <div>
+            <span class="pill pill-good">🤖 第 ${it.turn} 轮</span>
+            <code style="margin-left:5px">${escapeHtml((it.model || '').slice(0, 24))}</code>
+            <span style="color:var(--fg-muted);margin-left:6px">${formatTsShort(it.ts)}</span>
+          </div>
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+            <span class="ev-chip ${dkCls}">上下文 <strong>${it.ctx_k}k</strong> (${dk >= 0 ? '+' : ''}${dk}k)</span>
+            <span class="ev-chip ev-zero">输出 ${it.out_k}k · ${it.cost_u}U</span>
+          </div>
+        </div>
+        ${it.thinking ? `<div class="tl-think">💭 思考脉络: ${escapeHtml(it.thinking)}</div>` : ''}
+        ${it.text ? `<div class="tl-body">${escapeHtml(it.text)}</div>` : ''}
+        ${(it.tools && it.tools.length) ? `
+          <div class="tl-tools">
+            ${it.tools.map((t) => `<span class="tl-tool-tag">🔧 ${escapeHtml(t.name)}${t.target ? `: ${escapeHtml(t.target)}` : ''}</span>`).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+function renderContextDrawer(res, silentRefresh = false) {
+  const s = res.session;
+  const comp = res.composition || {};
+  const hs = res.hotspots || {};
+  const bodyEl = document.getElementById('ctxDrawerBody');
+  const prevScroll = silentRefresh ? bodyEl.scrollTop : 0;
+
+  document.getElementById('ctxHeadTitleRow').innerHTML = `
+    ${platPill(s.platform)}
+    <span style="font-size:15px;font-weight:700">${escapeHtml(s.display_name)}</span>
+    ${idChipHtml(s.session_uid)}
+    ${qTierPill(s.q_tier_code, `${s.Q_final}分 · ${s.q_tier_label}`)}
+    ${s.is_active ? `<span class="pill pill-good">⚡ 活跃对话 (${s.seconds_ago}s前更新 · 自动热同步)</span>` : ''}
+  `;
+
+  const lineageParts = [];
+  if (s.cwd) {
+    lineageParts.push(`<span class="id-chip" data-copy-id="${escapeHtml(s.cwd)}" title="点击复制工作区路径">📁 工作区: ${escapeHtml(s.cwd)}</span>`);
+  }
+  if (s.parent_session) {
+    lineageParts.push(`<span>⬆️ 父对话: <button class="ctx-btn" data-open-ctx="${escapeHtml(s.parent_session.session_uid)}">${escapeHtml(s.parent_session.display_name)} (${s.parent_session.max_ctx_k}k)</button></span>`);
+  }
+  if (s.subagents && s.subagents.length) {
+    lineageParts.push(`<span>🌿 子代理上下文 (${s.subagents.length}): ${s.subagents.slice(0, 8).map((c) => `<button class="ctx-btn" data-open-ctx="${escapeHtml(c.session_uid)}" title="点击切换透视该子代理的独立上下文">${escapeHtml(c.display_name.slice(0, 18))} (${c.max_ctx_k}k)</button>`).join(' ')}</span>`);
+  }
+  document.getElementById('ctxHeadLineage').innerHTML = lineageParts.join(' <span style="color:var(--border-strong)">|</span> ') || '<span>独立会话 · 无外部关联子代理</span>';
+
+  const totCompDenom = Math.max(0.1, (comp.base_system_k || 0) + (comp.user_dialogue_k || 0) + (comp.files_and_tools_k || 0));
+  const bPct = (((comp.base_system_k || 0) / totCompDenom) * 100).toFixed(1);
+  const uPct = (((comp.user_dialogue_k || 0) / totCompDenom) * 100).toFixed(1);
+  const fPct = (((comp.files_and_tools_k || 0) / totCompDenom) * 100).toFixed(1);
+
+  bodyEl.innerHTML = `
+    <div class="ctx-kpi-row">
+      <div class="ctx-kpi-box">
+        <div class="ck-lbl">当前实时上下文水位</div>
+        <div class="ck-val text-accent">${s.current_ctx_k} k</div>
+        <div class="ck-sub">首轮系统底座 ${s.base_ctx_k}k · 均值 ${s.mean_ctx_k}k</div>
+      </div>
+      <div class="ctx-kpi-box">
+        <div class="ck-lbl">历史最高峰值水位</div>
+        <div class="ck-val ${s.max_ctx_k >= 165 ? 'text-bad' : 'text-good'}">${s.max_ctx_k} k</div>
+        <div class="ck-sub">主对话 ${s.planner_turns} 轮 · 用户提问 ${s.user_turns} 轮</div>
+      </div>
+      <div class="ctx-kpi-box">
+        <div class="ck-lbl">上下文压缩 &amp; 缓存重读税</div>
+        <div class="ck-val ${s.compactions > 0 ? 'text-warn' : 'text-good'}">${s.compactions} 次压缩</div>
+        <div class="ck-sub">历史缓存重读占本单总额 ${s.cache_tax_share_pct}%</div>
+      </div>
+      <div class="ctx-kpi-box">
+        <div class="ck-lbl">总消耗额度 &amp; 功率</div>
+        <div class="ck-val">${s.cost_u} U</div>
+        <div class="ck-sub">功率 ${s.burn_uh} U/h · 耗时 ${s.exec_min}m</div>
+      </div>
+    </div>
+
+    <div class="surface-block" style="padding:12px 15px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:7px;font-size:12px">
+        <strong>峰值上下文构成拆解（这 ${s.max_ctx_k}k 上下文里装了什么？）</strong>
+        <span style="color:var(--fg-muted)">模型累计输出生成: ${comp.model_output_k || 0}k Tokens</span>
+      </div>
+      <div class="prop-track" style="height:10px">
+        <div class="prop-seg" style="width:${bPct}%;background:#8b5cf6"></div>
+        <div class="prop-seg" style="width:${uPct}%;background:#38bdf8"></div>
+        <div class="prop-seg" style="width:${fPct}%;background:#f59e0b"></div>
+      </div>
+      <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;color:var(--fg-secondary)">
+        <span><span class="p-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#8b5cf6;margin-right:5px"></span>系统/规则/MCP底座: <strong>${comp.base_system_k}k (${bPct}%)</strong></span>
+        <span><span class="p-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#38bdf8;margin-right:5px"></span>用户提问与对话: <strong>${comp.user_dialogue_k}k (${uPct}%)</strong></span>
+        <span><span class="p-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#f59e0b;margin-right:5px"></span>文件读取/终端回显/原图注入: <strong>${comp.files_and_tools_k}k (${fPct}%)</strong></span>
+      </div>
+    </div>
+
+    <div class="surface-block" style="padding:12px 15px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <strong style="font-size:13px">逐轮上下文水位爬升与压缩锯齿轨迹</strong>
+        <span style="font-size:11px;color:var(--fg-muted)">纵轴: input + cache_read (k Tokens)</span>
+      </div>
+      <div class="chart-frame" style="padding:4px">
+        <svg id="ctxTrajSvg" viewBox="0 0 880 210" preserveAspectRatio="xMidYMid meet"></svg>
+        <div id="ctxTrajTip" class="floating-tip hidden"></div>
+      </div>
+    </div>
+
+    <div class="ctx-hotspots-grid">
+      <div class="surface-block" style="padding:12px 15px">
+        <strong style="font-size:12.5px">纳入本对话上下文的工作区文件 / 视觉素材 (${(hs.workspace_files || []).length})</strong>
+        <div class="ctx-file-list">
+          ${(hs.workspace_files && hs.workspace_files.length)
+            ? hs.workspace_files.map((f) => `
+              <span class="ctx-file-chip id-chip" data-copy-id="${escapeHtml(f.path)}" title="完整路径 (点击复制): ${escapeHtml(f.path)}">
+                <span>${f.is_media ? '🖼' : '📄'}</span>
+                <span>${escapeHtml(f.short_name)}</span>
+                <span style="color:var(--fg-muted)">${escapeHtml(f.ops)}×${f.count}</span>
+              </span>
+            `).join('')
+            : `<span style="font-size:11.5px;color:var(--fg-muted)">该对话未直接读写本地文件（纯对话或终端命令会话）</span>`}
+        </div>
+      </div>
+
+      <div class="surface-block" style="padding:12px 15px">
+        <strong style="font-size:12.5px">单步上下文暴涨点 &amp; 压缩断崖定位</strong>
+        <div>
+          ${(hs.ctx_spikes && hs.ctx_spikes.length)
+            ? hs.ctx_spikes.map((sp) => `
+              <div class="ctx-spike-item" data-jump-turn="${sp.turn}" title="点击跳转到第 ${sp.turn} 轮详情">
+                <span>第 <strong>${sp.turn}</strong> 轮 · <span style="color:var(--fg-secondary)">${escapeHtml(sp.trigger.slice(0, 38))}</span></span>
+                <span class="text-bad" style="font-weight:700">+${sp.delta_k}k → ${sp.ctx_k}k</span>
+              </div>
+            `).join('')
+            : `<div style="font-size:11.5px;color:var(--fg-muted);margin-top:6px">全程上下文平稳增长，无单步 ≥+5k 的大体积注入</div>`}
+        </div>
+      </div>
+    </div>
+
+    <div class="surface-block" style="padding:14px 16px">
+      <div class="ctx-stream-toolbar">
+        <div>
+          <strong style="font-size:13.5px">对话上下文消息与工具实况脉络</strong>
+          <span style="font-size:11.5px;color:var(--fg-muted);margin-left:6px">(展示 ${res.timeline?.length || 0} 个关键上下文节点)</span>
+        </div>
+        <div class="filter-bar">
+          <div class="seg-control" id="ctxStreamSeg" style="margin-bottom:0">
+            <button class="seg-btn ${ctxStreamFilter === 'all' ? 'active' : ''}" data-cf="all">全部脉络</button>
+            <button class="seg-btn ${ctxStreamFilter === 'qa' ? 'active' : ''}" data-cf="qa">仅看问答</button>
+            <button class="seg-btn ${ctxStreamFilter === 'spike' ? 'active' : ''}" data-cf="spike">暴涨步(≥8k)</button>
+            <button class="seg-btn ${ctxStreamFilter === 'compact' ? 'active' : ''}" data-cf="compact">压缩节点</button>
+          </div>
+          <input type="text" id="ctxStreamSearch" value="${escapeHtml(ctxSearchKw)}" placeholder="搜索上下文提问、回复或文件名…" style="min-width:210px" />
+        </div>
+      </div>
+      <div id="ctxTimelineList" class="ctx-timeline"></div>
+    </div>
+  `;
+
+  renderCtxTrajectorySvg(res);
+  renderCtxTimelineStream();
+
+  bodyEl.querySelectorAll('[data-jump-turn]').forEach((el) => {
+    el.addEventListener('click', () => jumpToTimelineTurn(Number(el.getAttribute('data-jump-turn'))));
+  });
+  bodyEl.querySelectorAll('#ctxStreamSeg .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ctxStreamFilter = btn.dataset.cf;
+      bodyEl.querySelectorAll('#ctxStreamSeg .seg-btn').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderCtxTimelineStream();
+    });
+  });
+  bodyEl.querySelector('#ctxStreamSearch')?.addEventListener('input', (e) => {
+    ctxSearchKw = e.target.value || '';
+    renderCtxTimelineStream();
+  });
+
+  if (silentRefresh && prevScroll > 0) {
+    bodyEl.scrollTop = prevScroll;
+  }
 }
 
 async function updateSimulator() {
@@ -882,8 +1298,9 @@ function startRealtimeStreams() {
           const fresh = await callBackend('dashboard', { platform: plat });
           renderAll(fresh);
           updateSimulator();
+          if (activeCtxUid) openContextDrawer(activeCtxUid, true);
           const isRename = String(msg.source || '').includes('rename') || String(msg.source || '').includes('summary');
-          flashLiveBadge(isRename ? `⚡ 已实时同步最新对话名称 (v${msg.version})` : `⚡ 已捕获新步进并更新模型 (v${msg.version})`);
+          flashLiveBadge(isRename ? `⚡ 已实时同步最新对话名称 (v${msg.version})` : `⚡ 已捕获新步进并更新模型与上下文 (v${msg.version})`);
         }
       } catch {}
     });
@@ -891,15 +1308,16 @@ function startRealtimeStreams() {
     if (appPollTimer) clearInterval(appPollTimer);
     appPollTimer = setInterval(async () => {
       try {
-        if (document.activeElement && (document.activeElement.classList.contains('q-input') || document.activeElement.tagName === 'SELECT')) return;
+        if (document.activeElement && (document.activeElement.classList.contains('q-input') || document.activeElement.id === 'ctxStreamSearch' || document.activeElement.tagName === 'SELECT')) return;
         const vInfo = await callBackend('version', {});
         if (vInfo?.version && vInfo.version > currentDataVersion) {
           const plat = document.getElementById('platformFilter').value;
           const fresh = await callBackend('dashboard', { platform: plat });
           renderAll(fresh);
           updateSimulator();
+          if (activeCtxUid) openContextDrawer(activeCtxUid, true);
           const isRename = String(vInfo.source || '').includes('rename') || String(vInfo.source || '').includes('summary');
-          flashLiveBadge(isRename ? `⚡ 已实时同步最新对话名称 (v${vInfo.version})` : `⚡ 已捕获新步进并更新模型 (v${vInfo.version})`);
+          flashLiveBadge(isRename ? `⚡ 已实时同步最新对话名称 (v${vInfo.version})` : `⚡ 已捕获新步进并更新模型与上下文 (v${vInfo.version})`);
         }
       } catch {}
     }, 2200);
@@ -907,13 +1325,30 @@ function startRealtimeStreams() {
 }
 
 function bindEvents() {
-  // 全局委托：点击 #短编号 一键复制完整会话 ID
+  // 全局委托：点击 #短编号 复制完整 ID；点击对话标题或 [透视上下文] 打开侧滑上下文透视抽屉
   document.addEventListener('click', (ev) => {
+    const ctxTrigger = ev.target.closest('[data-open-ctx]');
+    if (ctxTrigger && ctxTrigger.dataset.openCtx) {
+      ev.stopPropagation();
+      openContextDrawer(ctxTrigger.dataset.openCtx, false);
+      return;
+    }
     const chip = ev.target.closest('.id-chip');
     if (chip && chip.dataset.copyId) {
       navigator.clipboard?.writeText(chip.dataset.copyId).catch(() => {});
-      showStatus(`已复制完整对话 ID: ${chip.dataset.copyId}`, 2200);
+      showStatus(`已复制: ${chip.dataset.copyId}`, 2200);
     }
+  });
+
+  document.getElementById('btnCloseCtx')?.addEventListener('click', () => closeContextDrawer());
+  document.getElementById('btnRefreshCtx')?.addEventListener('click', () => {
+    if (activeCtxUid) openContextDrawer(activeCtxUid, false);
+  });
+  document.getElementById('ctxDrawerOverlay')?.addEventListener('click', (ev) => {
+    if (ev.target.id === 'ctxDrawerOverlay') closeContextDrawer();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && activeCtxUid) closeContextDrawer();
   });
 
   document.querySelectorAll('.nav-tab').forEach((btn) => {
@@ -998,7 +1433,7 @@ async function boot() {
   }
 
   try {
-    mcpApp = new App({ name: 'QTC Observatory', version: '1.4.0' }, {});
+    mcpApp = new App({ name: 'QTC Observatory', version: '1.5.0' }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent?.kpis) renderAll(result.structuredContent);
     };

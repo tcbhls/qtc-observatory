@@ -27,7 +27,7 @@ if (cmd === 'sync' || cmd === 'report') {
   const dash = computeObservatoryAnalytics(db, 'all');
 
   console.log('========================================================================');
-  console.log(' QTC 观测中心 v1.4.0 — 五维证据累积型质量评分与受控因果对照快照');
+  console.log(' QTC 观测中心 v1.5.0 — 实时对话上下文透视与五维质量因果对照快照');
   console.log('========================================================================');
   console.log(`[增量采集] 扫描日志: ${syncRes.scanned_files} | 新增/改名/重评: ${syncRes.updated_sessions} | 耗时: ${syncRes.elapsed_ms}ms`);
   console.log(`[总样本池] 总收录会话: ${dash.kpis.total_sessions} 个 (主对话: ${dash.kpis.root_projects}, 子代理: ${dash.kpis.subagent_sessions}) | 受控对照: ${dash.kpis.paired_experiment_count} 组`);
