@@ -1,376 +1,311 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>QTC Observatory — 跨Agent实时监测与因果对照中心</title>
+  <title>QTC 观测中心</title>
   <style>/*__INLINE_CSS__*/</style>
 </head>
 <body>
-  <div class="app-shell">
-    <!-- 顶部极简导航栏 -->
+  <div class="shell">
+    <!-- 极简顶栏 -->
     <header class="topbar">
-      <div class="brand-group">
-        <div class="logo-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 3v18h18"/><path d="M7 14l4-4 4 4 6-7"/>
-          </svg>
-        </div>
-        <div class="brand-title-wrap">
-          <h1>QTC 观测中心</h1>
-          <span class="ver-tag">v1.5</span>
-        </div>
-        <span class="divider-v"></span>
-        <div id="liveStreamBadge" class="live-status" title="只读旁路监听中：0 Prompt 注入、0 执行拦截，改名或新增步进均秒级同步">
-          <span class="status-dot"></span>
-          <span id="liveStatusText">正在连接实时流…</span>
-        </div>
+      <div class="brand">
+        <h1>QTC 观测中心</h1>
+        <span class="ver">v1.6</span>
+        <span class="dot-live" id="liveDot" title="零干扰只读监听中"></span>
+        <span class="live-hint" id="liveStatusText">实时监听中</span>
       </div>
 
-      <div class="toolbar">
-        <div class="select-wrap">
-          <select id="platformFilter" title="筛选 AI Agent 平台">
-            <option value="all">全部平台</option>
-            <option value="antigravity">Antigravity</option>
-            <option value="dsh">DeepSeek (DSH)</option>
-            <option value="codex">OpenAI Codex</option>
-            <option value="claude-code">Claude Code</option>
-            <option value="custom">Custom 接入</option>
-          </select>
-        </div>
-        <button id="btnExport" class="btn ghost">导出 CSV</button>
-        <button id="btnSync" class="btn primary">同步最新数据</button>
+      <div class="actions">
+        <select id="platformFilter" aria-label="筛选平台">
+          <option value="all">全部平台</option>
+          <option value="antigravity">Antigravity</option>
+          <option value="dsh">DeepSeek (DSH)</option>
+          <option value="codex">OpenAI Codex</option>
+          <option value="claude-code">Claude Code</option>
+          <option value="custom">Custom</option>
+        </select>
+        <button id="btnTheme" class="btn" title="切换浅色 / 深色外观">外观</button>
+        <button id="btnExport" class="btn">导出 CSV</button>
+        <button id="btnSync" class="btn primary">同步</button>
       </div>
     </header>
 
-    <!-- 实时活跃对话脉搏栏（直接显示对话名称 + 短编号） -->
-    <section id="livePulseStrip" class="live-rail" aria-label="实时活跃对话"></section>
+    <!-- 正在活跃对话（极简一行，点击直达对应对话监测） -->
+    <section id="livePulseStrip" class="active-bar"></section>
 
-    <!-- Linear 风格下划线标签导航 -->
-    <nav class="nav-tabs" role="tablist">
-      <button class="nav-tab active" data-tab="sesame">策略对照与耗用率审计 <span id="alertCountPill" class="nav-badge">0</span></button>
-      <button class="nav-tab" data-tab="overview">全局概览与平台矩阵</button>
-      <button class="nav-tab" data-tab="regression">实时回归与相图实验室</button>
-      <button class="nav-tab" data-tab="prescribe">双模式最优工作法推算</button>
-      <button class="nav-tab" data-tab="samples">对话样本库与质量校准</button>
+    <!-- 常驻极简：今日 · 本周 · 累计 Token 与近 7 日柱状趋势 -->
+    <section id="tokenOverviewStrip" class="summary-grid"></section>
+
+    <!-- 极简四栏导航 -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview">Token 与模型统计</button>
+      <button class="tab" data-tab="samples">对话列表</button>
+      <button class="tab" data-tab="sesame">方案对比 <span id="alertCountPill" class="count-tag">0</span></button>
+      <button class="tab" data-tab="regression">趋势图表</button>
     </nav>
 
-    <div id="statusBanner" class="toast-banner hidden"></div>
+    <div id="statusBanner" class="toast hidden"></div>
 
-    <main class="workspace">
-      <!-- TAB 3 (现设为默认首屏，直击核心决策！): 策略对照与耗用率审计 -->
-      <section id="tab-sesame" class="view-panel active">
-        <!-- 交互式任意 A vs B 配对验算器 -->
-        <div class="surface-block">
-          <div class="section-head">
+    <main class="main-area">
+      <!-- 1. Token 与模型统计（默认首屏） -->
+      <section id="tab-overview" class="panel active">
+        <div class="card">
+          <div class="card-head split">
             <div>
-              <h2>自由配对验算台（基线 B vs 实验方案 A）</h2>
-              <p>任选两个对话或前后阶段进行受控对比。遵循守恒式 <code>c_A/c_B = (1 + ΔC_dot%) × (1 - s_T%)</code>，对话改名会实时同步至此列表。</p>
+              <h2>各模型 Token 消耗分类</h2>
+              <p>按推理步真实发生时间精确归集每个模型的输入、缓存重读与输出 Token。</p>
+            </div>
+            <div class="seg" id="modelPeriodSeg">
+              <button class="seg-item active" data-mp="today">今日</button>
+              <button class="seg-item" data-mp="week">本周</button>
+              <button class="seg-item" data-mp="all">累计全部</button>
             </div>
           </div>
-
-          <div class="ab-selector-bar">
-            <div class="field-block">
-              <label for="cmpBaseSelect">对照基线 B（优化前阶段 / 原方案对话）</label>
-              <select id="cmpBaseSelect"></select>
-            </div>
-            <div class="ab-arrow" aria-hidden="true">→</div>
-            <div class="field-block">
-              <label for="cmpTargetSelect">实验方案 A（优化后阶段 / 新方案对话）</label>
-              <select id="cmpTargetSelect"></select>
-            </div>
-            <div class="field-block compact">
-              <label for="cmpScaleInput" title="若实验A完成的页数/模块数是基线B的 0.6 倍，填入 0.60 即可精确换算单位产出速度与单价">产出体量比 (M_A / M_B)</label>
-              <input type="number" id="cmpScaleInput" value="1.0" min="0.1" max="20" step="0.05" />
-            </div>
-          </div>
-
-          <div id="cmpCustomResult" class="ab-scorecard"></div>
-        </div>
-
-        <!-- 受控因果对照实验榜 -->
-        <div class="surface-block">
-          <div class="section-head split">
-            <div>
-              <h2>受控因果对照实验榜</h2>
-              <p>仅纳入有严格可比基准的实验（同对话前后优化阶段、同工程目录跨对话迭代、长对话上下文膨胀），已自动剥离孤立微探针。</p>
-            </div>
-            <div class="select-wrap">
-              <select id="pairCategoryFilter">
-                <option value="all">全部受控对照类型</option>
-                <option value="replacement">同对话提速/换方案自对照</option>
-                <option value="cross_project">同工程目录跨对话迭代</option>
-                <option value="bloat_drift">长对话前后耗用率膨胀</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="table-container">
-            <table class="clean-table" id="sesameTable">
+          <div class="table-wrap">
+            <table class="minimal-table" id="modelTokenTable">
               <thead>
                 <tr>
-                  <th style="min-width:270px">对话名称 &amp; 对照双方（基线 B → 实验 A）</th>
-                  <th class="num" style="min-width:130px">完成质量对比</th>
-                  <th class="num" style="min-width:125px">耗时 / 省时率</th>
-                  <th class="num" style="min-width:175px">额度耗用率 (U/h) &amp; 成本</th>
-                  <th style="min-width:145px">裁决结论</th>
-                  <th style="min-width:230px">关键成因拆解</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 1: 全局概览 -->
-      <section id="tab-overview" class="view-panel">
-        <div id="kpiGrid" class="metric-strip"></div>
-
-        <div class="grid-2">
-          <div class="surface-block">
-            <div class="section-head">
-              <h2>金钱/额度消耗结构</h2>
-              <p>按 API 物理计费权重拆解：为什么上下文重复读取往往吃掉大头？</p>
-            </div>
-            <div id="costStackBar" class="prop-bar-group"></div>
-          </div>
-          <div class="surface-block">
-            <div class="section-head">
-              <h2>任务挂钟耗时结构</h2>
-              <p>分离后台异步渲染/编译等待、模型流式思考与同步工具执行。</p>
-            </div>
-            <div id="timeStackBar" class="prop-bar-group"></div>
-          </div>
-        </div>
-
-        <div class="surface-block">
-          <div class="section-head">
-            <h2>各 AI Agent 平台横向统计矩阵</h2>
-            <p>跨平台统一折算口径（标准均衡 High 模型 1M Input = 1.0U，Cache Read = 0.2x，Output = 5.0x）。</p>
-          </div>
-          <div class="table-container">
-            <table class="clean-table" id="platformTable">
-              <thead>
-                <tr>
-                  <th>Agent 平台</th>
-                  <th class="num">收录对话 (主+子)</th>
-                  <th class="num">累计轮数</th>
+                  <th>模型名称</th>
+                  <th>平台</th>
+                  <th class="num">活跃对话 / 轮数</th>
                   <th class="num">新增输入</th>
                   <th class="num">缓存重读</th>
                   <th class="num">模型输出</th>
-                  <th class="num">完成质量均分</th>
-                  <th class="num">平均耗用率</th>
-                  <th class="num">累计时长 / 总额度</th>
+                  <th class="num" style="min-width:170px">总 Token &amp; 占比</th>
+                  <th class="num">折算额度</th>
                 </tr>
               </thead>
               <tbody></tbody>
             </table>
           </div>
         </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>近 7 日逐日 Token 明细</h2>
+              <p>按本地自然日统计每日跨 Agent 用量变化。</p>
+            </div>
+            <div class="table-wrap">
+              <table class="minimal-table" id="dailyTokenTable">
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th class="num">活跃对话</th>
+                    <th class="num">轮数</th>
+                    <th class="num">输入 + 缓存</th>
+                    <th class="num">输出</th>
+                    <th class="num">当日总 Token</th>
+                    <th class="num">额度</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>各平台汇总</h2>
+              <p>全平台累计会话、完成质量均分与小时耗用率。</p>
+            </div>
+            <div class="table-wrap">
+              <table class="minimal-table" id="platformTable">
+                <thead>
+                  <tr>
+                    <th>平台</th>
+                    <th class="num">对话 (主+子)</th>
+                    <th class="num">总 Token</th>
+                    <th class="num">质量均分</th>
+                    <th class="num">平均功率</th>
+                    <th class="num">时长 / 额度</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       </section>
 
-      <!-- TAB 2: 6大实时回归与耗用率相图 -->
-      <section id="tab-regression" class="view-panel">
-        <div class="surface-block">
-          <div class="section-head split">
+      <!-- 2. 对话列表（极简高对比度标题，点击即看对应对话监测） -->
+      <section id="tab-samples" class="panel">
+        <div class="card">
+          <div class="card-head split">
             <div>
-              <h2 id="regTitle">策略优化因果相图</h2>
-              <div id="regFormula" class="formula-code"></div>
+              <h2>全部对话列表</h2>
+              <p>点击任意对话标题打开简洁监测侧栏（查看上下文变化与对话内容）；悬停质量分可看评分依据。</p>
             </div>
-            <div class="btn-row">
-              <button id="btnExportChartPng" class="btn ghost sm">导出 PNG</button>
-              <button id="btnExportChartSvg" class="btn ghost sm">导出 SVG</button>
-            </div>
-          </div>
-
-          <div class="seg-control" id="regSelector">
-            <button class="seg-btn active" data-reg="phase">① 省时率 vs 耗用率相图</button>
-            <button class="seg-btn" data-reg="power">② 轮数幂律膨胀</button>
-            <button class="seg-btn" data-reg="linear">③ 物理计费线性吞吐</button>
-            <button class="seg-btn" data-reg="quality">④ 完成质量 vs 轮数</button>
-            <button class="seg-btn" data-reg="latency">⑤ 单步推理延迟回归</button>
-            <button class="seg-btn" data-reg="sigmoid">⑥ 在线 IRLS 生死线</button>
-          </div>
-
-          <div class="chart-frame">
-            <svg id="regSvg" viewBox="0 0 900 410" preserveAspectRatio="xMidYMid meet"></svg>
-            <div id="chartTooltip" class="floating-tip hidden"></div>
-          </div>
-        </div>
-
-        <div class="surface-block">
-          <div class="section-head">
-            <h2>数学模型在线自修正轨迹</h2>
-            <p>每当新对话步进落盘或人工校准质量分，系统自动重解 OLS 与 IRLS 方程组并记录参数演化。</p>
-          </div>
-          <div class="table-container" style="max-height:240px">
-            <table class="clean-table" id="evolutionTable">
-              <thead>
-                <tr>
-                  <th>更新时刻</th>
-                  <th class="num">样本数 n</th>
-                  <th class="num">累计轮数</th>
-                  <th class="num">幂律指数 β</th>
-                  <th class="num">线性费率 k</th>
-                  <th class="num">质量斜率 β_Q</th>
-                  <th class="num">50%生死线</th>
-                  <th class="num">IRLS 准确率</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 4: 双模式推算与策略沙盘 -->
-      <section id="tab-prescribe" class="view-panel">
-        <div id="constStrip" class="formula-banner"></div>
-
-        <div class="grid-2">
-          <div id="modeCeBox" class="surface-block accent-top-emerald"></div>
-          <div id="modeQualBox" class="surface-block accent-top-sky"></div>
-        </div>
-
-        <div class="surface-block">
-          <div class="section-head">
-            <h2>事前策略防坑模拟器（对比同任务标准均衡基线）</h2>
-            <p>在启动大规模并发子代理或切换顶配模型前，基于当前实时拟合参数预演省时率与额度耗用率变化：</p>
-          </div>
-          <div class="sim-controls-grid">
-            <div class="slider-field">
-              <div class="slider-top"><span>预计基准轮数</span><strong id="lblSimTurns">60 轮</strong></div>
-              <input type="range" id="simTurns" min="8" max="400" value="60" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-top"><span>主模型费率档位</span><strong id="lblSimModel">1.0x</strong></div>
-              <select id="simModel">
-                <option value="2.0">2.0x — 顶配 (Neon-XHigh / Opus)</option>
-                <option value="1.35">1.35x — 旗舰 (Sonnet / GPT-High)</option>
-                <option value="1.0" selected>1.0x — 均衡 (Carbon-High / R1)</option>
-                <option value="0.65">0.65x — DSH 标准档</option>
-                <option value="0.28">0.28x — 轻量 (Hydrogen / Flash)</option>
-              </select>
-            </div>
-            <div class="slider-field">
-              <div class="slider-top"><span>单轮并行工具数</span><strong id="lblSimTools">3.0</strong></div>
-              <input type="range" id="simTools" min="1" max="8" step="0.5" value="3.0" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-top"><span>平均上下文水位</span><strong id="lblSimCtx">65k</strong></div>
-              <input type="range" id="simCtx" min="20" max="220" step="5" value="65" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-top"><span>并发子代理数量</span><strong id="lblSimSubs">0 个</strong></div>
-              <input type="range" id="simSubs" min="0" max="30" step="1" value="0" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-top"><span>子代理模型与复读模式</span></div>
-              <select id="simSubMode">
-                <option value="0.28|0">轻量 Flash (0.28x) · 仅回摘要零复读</option>
-                <option value="2.0|1">顶配 Inherit (2.0x) · 主对话复读原图/原文</option>
-              </select>
-            </div>
-          </div>
-          <div id="simResultBar" class="ab-scorecard" style="margin-top:14px"></div>
-        </div>
-      </section>
-
-      <!-- TAB 5: 对话样本明细与质量校准 -->
-      <section id="tab-samples" class="view-panel">
-        <div class="surface-block">
-          <div class="section-head">
-            <h2>任务完成质量 Q_task 五维证据累积评分标准（v1.4）</h2>
-            <p>废除 90 分虚高起评！所有对话统一从 <strong>62.0 分中性待验基准</strong>起步，凭客观核验与下游真实采纳逐项加分，无反馈沉默结案自然停留在 60~66 分待定区：</p>
-          </div>
-          <div class="rubric-strip">
-            <div class="rubric-card">
-              <div class="rb-head"><span class="pill pill-unverified">0. 中性待验基准</span><code>62.0 分</code></div>
-              <div class="rb-desc">单轮无反馈沉默离开默认不送采纳分，严格与真正验通过的好任务拉开 25+ 分差距。</div>
-            </div>
-            <div class="rubric-card">
-              <div class="rb-head"><span class="pill pill-verified">1. 实质交付深度</span><code>0 ~ +8.0</code></div>
-              <div class="rb-desc">纯口头问答 <code>+0</code> · 终端核查 <code>+1.5</code> · 单文件落盘 <code>+3.5</code> · 多文件 <code>+6</code> · 深度工程 <code>+8</code>。</div>
-            </div>
-            <div class="rubric-card">
-              <div class="rb-head"><span class="pill pill-verified">2. 独立客观核验</span><code>-12 ~ +13</code></div>
-              <div class="rb-desc">改后构建/测试全绿 <code>+5.5</code> · 成品视觉自检 <code>+3.5</code> · 计划100%完结 <code>+2.5</code> · 子代理核验 <code>+1.5</code>；改后零验证 <code>-4</code> · 终局报错 <code>-8</code>。</div>
-            </div>
-            <div class="rubric-card">
-              <div class="rb-head"><span class="pill pill-excellent">3. 真实采纳转化</span><code>-5 ~ +14</code></div>
-              <div class="rb-desc">Git/安装包落库 <code>+6</code> · 显式认可/沉淀经验 <code>+5</code> · 多轮顺畅推进 <code>+4</code> · 加星 <code>+3.5</code> · 事后回访复用 <code>+2</code>；归档弃用 <code>-5</code>。</div>
-            </div>
-            <div class="rubric-card">
-              <div class="rb-head"><span class="pill pill-flawed">4. 意图对齐摩擦</span><code>-38 ~ +4</code></div>
-              <div class="rb-desc">多轮一次做对零返工 <code>+4</code>；中途纠偏已闭环 <code>-1.5~-7.5</code>；终局严重偏差未闭环 <code>-18</code>；质量倒退叫停 <code>-34</code>。</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="surface-block">
-          <div class="section-head split">
-            <div>
-              <h2>全机对话样本库与逐项证据明细校准</h2>
-              <p>每条对话透明展示加减分证据标签（点击 <code>#短编号</code> 复制完整 ID；手填校准分拥有最高覆盖权并立即重训全局模型）。</p>
-            </div>
-            <div class="filter-bar">
+            <div class="filter-row">
               <select id="tierFilter">
-                <option value="all">全部质量等级</option>
+                <option value="all">全部质量档位</option>
                 <option value="excellent">卓越闭环 (88+)</option>
                 <option value="verified">验证达标 (76~87.9)</option>
                 <option value="unverified">无反馈待定 (60~75.9)</option>
-                <option value="flawed">有瑕待修 / 失败 (&lt;60)</option>
-                <option value="human">已人工校准</option>
+                <option value="flawed">有瑕 / 失败 (&lt;60)</option>
+                <option value="human">已手动校准</option>
               </select>
               <select id="roleFilter">
-                <option value="all">全部角色</option>
-                <option value="execution">执行任务</option>
-                <option value="advisor">优化顾问</option>
-                <option value="probe">微探针</option>
+                <option value="all">全部类型</option>
+                <option value="execution">常规任务</option>
+                <option value="advisor">咨询顾问</option>
+                <option value="probe">短探针</option>
               </select>
-              <input type="text" id="searchBox" class="search-input" placeholder="搜索对话名称、证据标签、目录或 #编号…" />
+              <input type="text" id="searchBox" class="input-search" placeholder="搜索对话名称、模型或 #编号…" />
             </div>
           </div>
 
-          <div class="table-container" style="max-height:560px">
-            <table class="clean-table" id="projectsTable">
+          <div class="table-wrap tall">
+            <table class="minimal-table" id="projectsTable">
               <thead>
                 <tr>
-                  <th style="min-width:245px">对话名称 &amp; 工作区摘要</th>
-                  <th>平台 / 角色</th>
-                  <th>主力模型</th>
-                  <th class="num">轮数 (主+子)</th>
-                  <th style="min-width:175px">上下文水位 (当前 / 峰值)</th>
-                  <th class="num">耗时 / 总额度</th>
-                  <th class="num">耗用率</th>
-                  <th style="min-width:320px">完成质量 Q_task &amp; 评分证据明细</th>
+                  <th style="min-width:260px">对话名称</th>
+                  <th>平台 / 模型</th>
+                  <th class="num">轮数</th>
+                  <th class="num" style="min-width:130px">上下文 (当前 / 峰值)</th>
+                  <th class="num">总 Token</th>
+                  <th class="num">耗时 / 额度</th>
+                  <th class="num" style="min-width:145px">完成质量</th>
                 </tr>
               </thead>
               <tbody></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- 3. 方案对比 -->
+      <section id="tab-sesame" class="panel">
+        <div class="card">
+          <div class="card-head split">
+            <div>
+              <h2>前后方案与阶段效率对比</h2>
+              <p>受控对比同任务优化前后或同项目迭代的质量、省时率与烧钱功率变化。</p>
+            </div>
+            <div class="filter-row">
+              <select id="pairCategoryFilter">
+                <option value="all">全部对比类型</option>
+                <option value="replacement">同任务换方案前后对比</option>
+                <option value="cross_project">同项目跨对话对比</option>
+                <option value="bloat_drift">长对话前后膨胀对比</option>
+              </select>
+              <button id="btnToggleAb" class="btn">自定义两两对比</button>
+            </div>
+          </div>
+
+          <!-- 默认折叠的自定义对比器，保持界面干净 -->
+          <div id="customAbBox" class="ab-box hidden">
+            <div class="ab-inputs">
+              <div class="field">
+                <label for="cmpBaseSelect">基线 B</label>
+                <select id="cmpBaseSelect"></select>
+              </div>
+              <div class="field">
+                <label for="cmpTargetSelect">对比方案 A</label>
+                <select id="cmpTargetSelect"></select>
+              </div>
+              <div class="field narrow">
+                <label for="cmpScaleInput">产出比 (A/B)</label>
+                <input type="number" id="cmpScaleInput" value="1.0" min="0.1" max="20" step="0.05" />
+              </div>
+            </div>
+            <div id="cmpCustomResult" class="ab-result"></div>
+          </div>
+
+          <div class="table-wrap tall">
+            <table class="minimal-table" id="sesameTable">
+              <thead>
+                <tr>
+                  <th style="min-width:250px">对话名称 &amp; 对比范围</th>
+                  <th class="num">质量变化</th>
+                  <th class="num">耗时 / 省时</th>
+                  <th class="num">功率 &amp; 成本变化</th>
+                  <th>结论</th>
+                  <th style="min-width:210px">原因简述</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 趋势图表与策略预演 -->
+      <section id="tab-regression" class="panel">
+        <div class="card">
+          <div class="card-head split">
+            <div>
+              <h2 id="regTitle">省时率与功率变化相图</h2>
+              <div id="regFormula" class="mono-note"></div>
+            </div>
+            <div class="filter-row">
+              <button id="btnExportChartPng" class="btn">导出 PNG</button>
+              <button id="btnExportChartSvg" class="btn">导出 SVG</button>
+            </div>
+          </div>
+
+          <div class="seg" id="regSelector" style="margin-bottom:12px">
+            <button class="seg-item active" data-reg="phase">省时 vs 功率相图</button>
+            <button class="seg-item" data-reg="power">轮数成本幂律</button>
+            <button class="seg-item" data-reg="linear">吞吐线性关系</button>
+            <button class="seg-item" data-reg="quality">质量 vs 轮数</button>
+            <button class="seg-item" data-reg="latency">单步延迟</button>
+            <button class="seg-item" data-reg="sigmoid">窗口临界线</button>
+          </div>
+
+          <div class="chart-wrap">
+            <svg id="regSvg" viewBox="0 0 900 390" preserveAspectRatio="xMidYMid meet"></svg>
+            <div id="chartTooltip" class="chart-tip hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>任务成本快速预估</h2>
+            <p>调整轮数、模型倍率与子代理数，预估耗时与额度变化。</p>
+          </div>
+          <div class="sim-grid">
+            <label class="sim-item"><span>预计轮数: <strong id="lblSimTurns">60</strong></span><input type="range" id="simTurns" min="8" max="400" value="60" /></label>
+            <label class="sim-item"><span>主模型档位: <strong id="lblSimModel">1.0x</strong></span>
+              <select id="simModel">
+                <option value="2.0">2.0x 顶配 (XHigh / Opus)</option>
+                <option value="1.35">1.35x 旗舰 (Sonnet / GPT)</option>
+                <option value="1.0" selected>1.0x 均衡 (Carbon / R1)</option>
+                <option value="0.65">0.65x 标准 (DSH)</option>
+                <option value="0.28">0.28x 轻量 (Flash)</option>
+              </select>
+            </label>
+            <label class="sim-item"><span>单轮并行工具: <strong id="lblSimTools">3.0</strong></span><input type="range" id="simTools" min="1" max="8" step="0.5" value="3.0" /></label>
+            <label class="sim-item"><span>平均上下文: <strong id="lblSimCtx">65k</strong></span><input type="range" id="simCtx" min="20" max="220" step="5" value="65" /></label>
+            <label class="sim-item"><span>子代理数量: <strong id="lblSimSubs">0</strong></span><input type="range" id="simSubs" min="0" max="30" step="1" value="0" /></label>
+            <label class="sim-item"><span>子代理模式</span>
+              <select id="simSubMode">
+                <option value="0.28|0">轻量 0.28x · 仅回摘要</option>
+                <option value="2.0|1">顶配 2.0x · 主会话复读</option>
+              </select>
+            </label>
+          </div>
+          <div id="simResultBar" class="ab-result" style="margin-top:12px"></div>
         </div>
       </section>
     </main>
 
-    <!-- 侧滑式「对话上下文实时透视抽屉」 (点击任意对话名称或[透视上下文]按钮即刻滑出) -->
-    <div id="ctxDrawerOverlay" class="ctx-overlay hidden" aria-hidden="true">
-      <aside id="ctxDrawerPanel" class="ctx-drawer" role="dialog" aria-label="对话上下文实时透视">
-        <header class="ctx-drawer-head">
-          <div class="ctx-head-main">
-            <div id="ctxHeadTitleRow" class="conv-title-row"></div>
-            <div id="ctxHeadLineage" class="ctx-lineage-bar"></div>
+    <!-- 极简版「单对话监测侧栏」 -->
+    <div id="ctxDrawerOverlay" class="drawer-mask hidden" aria-hidden="true">
+      <aside id="ctxDrawerPanel" class="drawer-panel" role="dialog" aria-label="单对话监测详情">
+        <header class="drawer-head">
+          <div class="drawer-title-wrap">
+            <h2 id="ctxDrawerTitle" class="drawer-title">对话详情</h2>
+            <div id="ctxDrawerMeta" class="drawer-meta"></div>
           </div>
-          <div class="btn-row">
-            <button id="btnRefreshCtx" class="btn ghost sm" title="立即重新读取该对话最新落盘上下文">刷新上下文</button>
-            <button id="btnCloseCtx" class="btn sm">关闭 (Esc)</button>
+          <div class="filter-row">
+            <button id="btnRefreshCtx" class="btn sm">刷新</button>
+            <button id="btnCloseCtx" class="btn sm">关闭</button>
           </div>
         </header>
-
-        <div id="ctxDrawerBody" class="ctx-drawer-body">
-          <!-- 动态渲染：四维上下文水位卡 + 物理构成条 + 逐轮上下文锯齿曲线 + 关联文件/暴涨热源 + 对话消息实况流 -->
-        </div>
+        <div id="ctxDrawerBody" class="drawer-body"></div>
       </aside>
     </div>
   </div>

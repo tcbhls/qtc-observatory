@@ -544,6 +544,8 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
     const treeTurns = r.planner_turns + subTurns;
     const treeCost = r.weighted_cost_units + subCost;
     const treeRawCost = r.raw_cost_units + subs.reduce((a, x) => a + x.raw_cost_units, 0);
+    const treeTokens = (r.input_tokens + r.cache_read_tokens + r.output_tokens)
+      + subs.reduce((a, x) => a + x.input_tokens + x.cache_read_tokens + x.output_tokens, 0);
     const totCmd = r.cmd_total + subs.reduce((a, x) => a + x.cmd_total, 0);
     const totFail = r.cmd_failed + subs.reduce((a, x) => a + x.cmd_failed, 0);
     const errRate = totCmd > 0 ? totFail / totCmd : 0;
@@ -579,6 +581,7 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
       current_ctx_k: r.current_ctx_k || r.max_ctx_k,
       mean_ctx_k: r.mean_ctx_k,
       max_ctx_k: r.max_ctx_k,
+      total_tokens: treeTokens,
       cache_tax_share: r.cache_tax_share,
       T_min: Number(execMin.toFixed(2)),
       root_C: Number(r.weighted_cost_units.toFixed(4)),
@@ -966,10 +969,151 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
   const totalBgMin = filteredSessions.reduce((a, s) => a + s.bg_wait_sec, 0) / 60;
   const totTimeDenom = Math.max(1e-9, totalLlmMin + totalSyncMin + totalBgMin);
 
+  // ==========================================================================
+  // 计算「今日 (当天)」与「本周 (周一至今)」及「近 7 日逐日」精确 Token 监测数据
+  // ==========================================================================
+  function fmtDayKey(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  const nowDate = new Date();
+  const todayKey = fmtDayKey(nowDate);
+  const dowFromMon = (nowDate.getDay() + 6) % 7; // 周一=0 .. 周日=6
+  const monDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - dowFromMon);
+  const weekStartKey = fmtDayKey(monDate);
+  const sevenAgoDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 6);
+  const sevenStartKey = fmtDayKey(sevenAgoDate);
+  const queryFloorKey = weekStartKey < sevenStartKey ? weekStartKey : sevenStartKey;
+
+  let recentDailyRows = [];
+  let allModelAggRows = [];
+  try {
+    recentDailyRows = filterPlatform === 'all'
+      ? db.prepare('SELECT * FROM daily_token_usage WHERE day_key >= ?').all(queryFloorKey)
+      : db.prepare('SELECT * FROM daily_token_usage WHERE day_key >= ? AND platform = ?').all(queryFloorKey, filterPlatform);
+
+    allModelAggRows = filterPlatform === 'all'
+      ? db.prepare(`
+          SELECT model_name, platform, SUM(turns) AS turns, SUM(input_tokens) AS input_tokens,
+                 SUM(cache_read_tokens) AS cache_read_tokens, SUM(output_tokens) AS output_tokens,
+                 SUM(weighted_cost_u) AS cost_u, COUNT(DISTINCT session_uid) AS sessions
+          FROM daily_token_usage
+          GROUP BY model_name, platform
+        `).all()
+      : db.prepare(`
+          SELECT model_name, platform, SUM(turns) AS turns, SUM(input_tokens) AS input_tokens,
+                 SUM(cache_read_tokens) AS cache_read_tokens, SUM(output_tokens) AS output_tokens,
+                 SUM(weighted_cost_u) AS cost_u, COUNT(DISTINCT session_uid) AS sessions
+          FROM daily_token_usage
+          WHERE platform = ?
+          GROUP BY model_name, platform
+        `).all(filterPlatform);
+  } catch {}
+
+  function aggregateByModel(rowsSlice) {
+    const map = new Map();
+    for (const r of rowsSlice) {
+      const mName = r.model_name || 'default';
+      const key = `${r.platform}||${mName}`;
+      const prev = map.get(key) || {
+        model_name: mName,
+        platform: r.platform,
+        sessSet: new Set(),
+        sessions: 0,
+        turns: 0,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        cost_u: 0,
+      };
+      if (r.session_uid) prev.sessSet.add(r.session_uid);
+      else prev.sessions += Number(r.sessions || 0);
+      const iT = Number(r.input_tokens || 0);
+      const cT = Number(r.cache_read_tokens || 0);
+      const oT = Number(r.output_tokens || 0);
+      prev.turns += Number(r.turns || 0);
+      prev.input_tokens += iT;
+      prev.cache_read_tokens += cT;
+      prev.output_tokens += oT;
+      prev.total_tokens += iT + cT + oT;
+      prev.cost_u += Number(r.weighted_cost_u ?? r.cost_u ?? 0);
+      map.set(key, prev);
+    }
+    const list = [...map.values()].map((x) => ({
+      model_name: x.model_name,
+      platform: x.platform,
+      sessions: x.sessSet.size || x.sessions,
+      turns: x.turns,
+      input_tokens: x.input_tokens,
+      cache_read_tokens: x.cache_read_tokens,
+      output_tokens: x.output_tokens,
+      total_tokens: x.total_tokens,
+      cost_u: Number(x.cost_u.toFixed(2)),
+    })).sort((a, b) => b.total_tokens - a.total_tokens);
+    const grandTok = Math.max(1, list.reduce((a, v) => a + v.total_tokens, 0));
+    return list.map((x) => ({
+      ...x,
+      share_pct: Number(((x.total_tokens / grandTok) * 100).toFixed(1)),
+    }));
+  }
+
+  function summarizeDailySlice(rowsSlice) {
+    const sessSet = new Set();
+    let turns = 0, inTok = 0, caTok = 0, ouTok = 0, costU = 0;
+    const byPlat = {};
+    for (const r of rowsSlice) {
+      sessSet.add(r.session_uid);
+      turns += Number(r.turns || 0);
+      const iT = Number(r.input_tokens || 0);
+      const cT = Number(r.cache_read_tokens || 0);
+      const oT = Number(r.output_tokens || 0);
+      const cU = Number(r.weighted_cost_u || 0);
+      inTok += iT; caTok += cT; ouTok += oT; costU += cU;
+      byPlat[r.platform] = (byPlat[r.platform] || 0) + iT + cT + oT;
+    }
+    return {
+      active_sessions: sessSet.size,
+      turns,
+      input_tokens: inTok,
+      cache_read_tokens: caTok,
+      output_tokens: ouTok,
+      total_tokens: inTok + caTok + ouTok,
+      cost_u: Number(costU.toFixed(2)),
+      by_platform: byPlat,
+      by_model: aggregateByModel(rowsSlice),
+    };
+  }
+
+  const todayStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === todayKey));
+  const weekStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= weekStartKey));
+  const allTimeModels = aggregateByModel(allModelAggRows);
+
+  const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const last7Days = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - offset);
+    const dk = fmtDayKey(d);
+    const sl = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === dk));
+    last7Days.push({
+      day_key: dk,
+      short_date: offset === 0 ? '今日' : `${d.getMonth() + 1}/${d.getDate()}`,
+      weekday: WEEKDAY_CN[d.getDay()],
+      ...sl,
+    });
+  }
+
   return {
     generated_at: new Date().toISOString(),
     filter_platform: filterPlatform,
     live_active_sessions: liveActiveSessions,
+    token_periods: {
+      today_key: todayKey,
+      week_start_key: weekStartKey,
+      today: todayStats,
+      this_week: weekStats,
+      all_time_models: allTimeModels,
+      last_7_days: last7Days,
+    },
     model_evolution: evolutionHistory,
     kpis: {
       total_sessions: filteredSessions.length,

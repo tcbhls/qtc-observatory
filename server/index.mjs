@@ -330,7 +330,7 @@ if (IS_DAEMON) {
 
   const server = new McpServer({
     name: 'qtc-observatory',
-    version: '1.5.0',
+    version: '1.6.0',
   });
 
   registerAppResource(
@@ -381,7 +381,7 @@ if (IS_DAEMON) {
         content: [
           {
             type: 'text',
-            text: `已打开 QTC 跨Agent实时监测台 v1.5.0（当前实时监听 ${agentWatcher.watchedCount} 个日志源，收录 ${payload.kpis.total_sessions} 个真实会话，支持逐轮对话上下文实时透视，本地流式大屏 http://127.0.0.1:${WEB_PORT}）。`,
+            text: `已打开 QTC 观测中心 v1.6.0（极简自适应界面 · 支持今日/本周/分模型 Token 统计与简洁对话上下文监测，共收录 ${payload.kpis.total_sessions} 个会话）。`,
           },
         ],
         structuredContent: payload,

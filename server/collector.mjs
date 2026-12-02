@@ -14,7 +14,39 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 const HOME = homedir();
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 10;
+
+function toLocalDayKey(tsSec) {
+  if (!tsSec || tsSec <= 0) return '';
+  const d = new Date(tsSec * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function cleanModelName(rawModel = '', platform = '') {
+  const m = String(rawModel || '').trim();
+  if (!m || m.length <= 1 || m === 'unknown' || m === '<synthetic>') {
+    return platform ? `${platform}-default` : 'default-model';
+  }
+  return m;
+}
+
+function addDailyBucket(dailyMap, tsSec, modelName, platform, inp, cac, out, mult = 1.0) {
+  const dk = toLocalDayKey(tsSec);
+  if (!dk) return;
+  const mdl = cleanModelName(modelName, platform);
+  const key = `${dk}||${mdl}`;
+  const prev = dailyMap.get(key) || { dayKey: dk, model: mdl, turns: 0, inTok: 0, caTok: 0, ouTok: 0, costU: 0 };
+  prev.turns += 1;
+  prev.inTok += Number(inp || 0);
+  prev.caTok += Number(cac || 0);
+  prev.ouTok += Number(out || 0);
+  prev.costU += ((Number(inp || 0) + 0.2 * Number(cac || 0) + 5.0 * Number(out || 0)) / 1e6) * (mult || 1.0);
+  dailyMap.set(key, prev);
+}
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const WIN_PATH_RE = /(?<![a-zA-Z0-9\\])[c-zC-Z]:\\(?:[^\\/:*?"<>|\r\n]+\\?){1,6}/g;
@@ -684,6 +716,19 @@ export function openObservatoryDb(dataDir) {
       step_cost_u REAL NOT NULL,
       PRIMARY KEY (session_uid, turn_idx)
     );
+
+    CREATE TABLE IF NOT EXISTS daily_token_usage (
+      session_uid TEXT NOT NULL,
+      day_key TEXT NOT NULL,
+      model_name TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      turns INTEGER DEFAULT 0,
+      input_tokens INTEGER DEFAULT 0,
+      cache_read_tokens INTEGER DEFAULT 0,
+      output_tokens INTEGER DEFAULT 0,
+      weighted_cost_u REAL DEFAULT 0,
+      PRIMARY KEY (session_uid, day_key, model_name)
+    );
   `);
 
   // 平滑迁移旧表缺失列，并在算法大版本升级时自动清空一次水位触发全库重算 Q_task 与阶段对照
@@ -701,6 +746,21 @@ export function openObservatoryDb(dataDir) {
 
   const curVer = db.prepare('PRAGMA user_version').get()?.user_version || 0;
   if (curVer < SCHEMA_VERSION) {
+    db.exec('DROP TABLE IF EXISTS daily_token_usage;');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS daily_token_usage (
+        session_uid TEXT NOT NULL,
+        day_key TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        turns INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        weighted_cost_u REAL DEFAULT 0,
+        PRIMARY KEY (session_uid, day_key, model_name)
+      );
+    `);
     db.exec('DELETE FROM file_watermarks; DELETE FROM session_phases;');
     try { db.exec('DELETE FROM model_evolution;'); } catch {}
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -1034,6 +1094,7 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
   const pathCandidates = [];
   const userTexts = [];
   const turns = [];
+  const dailyMap = new Map();
   let hasHumanMetadata = false;
 
   for (let i = 0; i < steps.length; i++) {
@@ -1105,6 +1166,8 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
 
       const m = s.model || 'unknown';
       modelCounts.set(m, (modelCounts.get(m) || 0) + 1);
+      const { mult: stepMult } = resolveModelPricing(m, 'antigravity');
+      addDailyBucket(dailyMap, ts || endTs || startTs, m, 'antigravity', inp, cac, out, stepMult);
 
       const tcs = Array.isArray(s.tool_calls) ? s.tool_calls : [];
       toolCalls += tcs.length;
@@ -1298,7 +1361,7 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
     sub_ref_ids: JSON.stringify([...subRefIds]),
   }, qEval);
 
-  return { rec, turns, phaseSplit };
+  return { rec, turns, phaseSplit, dailyMap };
 }
 
 /** 2. 解析 DSH session.v4.jsonl(.zstd) */
@@ -1327,6 +1390,7 @@ function parseDshFile(filePath) {
   const userTexts = [];
   const pathCandidates = [];
   const turns = [];
+  const dailyMap = new Map();
   const plannerTimestamps = [];
 
   for (const line of rawText.split('\n')) {
@@ -1389,6 +1453,7 @@ function parseDshFile(filePath) {
 
       const msgStr = JSON.stringify(d.message || '');
       const outTok = Number(d.usage?.output_tokens || d.message?.usage?.output_tokens || estimateTokensFromText(msgStr));
+      const { mult: dshStepMult } = resolveModelPricing(modelName, 'dsh');
       if (d.usage?.input_tokens || d.message?.usage?.input_tokens) {
         exactUsageFound = true;
         const u = d.usage || d.message.usage;
@@ -1396,10 +1461,12 @@ function parseDshFile(filePath) {
         const cac = Number(u.cache_read_input_tokens || u.cached_tokens || 0);
         inSum += inp; caSum += cac; ouSum += outTok;
         ctxArr.push(inp + cac);
+        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'dsh', inp, cac, outTok, dshStepMult);
       } else {
         caSum += runningCtxTokens;
         ouSum += outTok;
         ctxArr.push(runningCtxTokens);
+        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'dsh', 0, runningCtxTokens, outTok, dshStepMult);
         runningCtxTokens += outTok;
       }
 
@@ -1560,7 +1627,7 @@ function parseDshFile(filePath) {
     sub_ref_ids: '[]',
   }, qEval);
 
-  return { rec, turns, phaseSplit: null };
+  return { rec, turns, phaseSplit: null, dailyMap };
 }
 
 /** 3. 解析 Claude Code JSONL */
@@ -1581,6 +1648,7 @@ function parseClaudeFile(filePath) {
   const userTexts = [];
   const plannerTimestamps = [];
   const turns = [];
+  const dailyMap = new Map();
 
   for (const line of lines) {
     let o;
@@ -1638,6 +1706,8 @@ function parseClaudeFile(filePath) {
         if (ts !== null) plannerTimestamps.push(ts);
         inSum += inp; caSum += cac; ouSum += out;
         ctxArr.push(inp + cac);
+        const { mult: clStepMult } = resolveModelPricing(modelName, 'claude-code');
+        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'claude-code', inp, cac, out, clStepMult);
 
         const cArr = Array.isArray(msg.content) ? msg.content : [];
         let tInTurn = 0;
@@ -1765,7 +1835,7 @@ function parseClaudeFile(filePath) {
     source_path: filePath,
     sub_ref_ids: '[]',
   }, qEval);
-  return { rec, turns, phaseSplit: null };
+  return { rec, turns, phaseSplit: null, dailyMap };
 }
 
 /** 4. 解析 OpenAI Codex JSONL */
@@ -1787,6 +1857,7 @@ function parseCodexFile(filePath) {
   const userTexts = [];
   const plannerTimestamps = [];
   const turns = [];
+  const dailyMap = new Map();
 
   for (const line of lines) {
     let o;
@@ -1871,6 +1942,8 @@ function parseCodexFile(filePath) {
       const lOu = Number(last.output_tokens || 0);
       sumDeltaIn += lIn; sumDeltaCached += lCa; sumDeltaOut += lOu;
       ctxArr.push(lIn + lCa);
+      const { mult: cxStepMult } = resolveModelPricing(modelName, 'codex');
+      addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'codex', lIn, lCa, lOu, cxStepMult);
 
       maxTotalIn = Math.max(maxTotalIn, Math.max(0, Number(tot.input_tokens || 0) - Number(tot.cached_input_tokens || 0)));
       maxTotalCached = Math.max(maxTotalCached, Number(tot.cached_input_tokens || 0));
@@ -1956,7 +2029,7 @@ function parseCodexFile(filePath) {
     source_path: filePath,
     sub_ref_ids: '[]',
   }, qEval);
-  return { rec, turns, phaseSplit: null };
+  return { rec, turns, phaseSplit: null, dailyMap };
 }
 
 /** 5. 解析通用自定义 Drop-in JSONL */
@@ -2005,7 +2078,9 @@ function parseCustomDropinFile(filePath) {
         source_path: filePath,
         sub_ref_ids: '[]',
       }, qTask);
-      items.push({ rec, turns: [], phaseSplit: null });
+      const dm = new Map();
+      addDailyBucket(dm, rec.ended_at, rec.primary_model, rec.platform, rec.input_tokens, rec.cache_read_tokens, rec.output_tokens, rec.model_mult);
+      items.push({ rec, turns: [], phaseSplit: null, dailyMap: dm });
     } catch {}
   }
   return items;
@@ -2155,6 +2230,18 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       ctx_k = excluded.ctx_k, out_k = excluded.out_k, llm_sec = excluded.llm_sec, step_cost_u = excluded.step_cost_u
   `);
 
+  const clearDailyForSess = db.prepare('DELETE FROM daily_token_usage WHERE session_uid = ?');
+  const upsertDaily = db.prepare(`
+    INSERT INTO daily_token_usage (session_uid, day_key, model_name, platform, turns, input_tokens, cache_read_tokens, output_tokens, weighted_cost_u)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_uid, day_key, model_name) DO UPDATE SET
+      turns = excluded.turns,
+      input_tokens = excluded.input_tokens,
+      cache_read_tokens = excluded.cache_read_tokens,
+      output_tokens = excluded.output_tokens,
+      weighted_cost_u = excluded.weighted_cost_u
+  `);
+
   let scanned = 0, updated = 0, skipped = 0;
   db.exec('BEGIN');
   try {
@@ -2193,11 +2280,22 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
 
       let lastUid = 'none';
       for (const pObj of parsedList) {
-        const { rec, turns, phaseSplit } = pObj;
+        const { rec, turns, phaseSplit, dailyMap } = pObj;
         lastUid = rec.session_uid;
         const bindParams = {};
         for (const [k, v] of Object.entries(rec)) bindParams[`$${k}`] = v;
         upsertSess.run(bindParams);
+
+        if (dailyMap && dailyMap.size > 0) {
+          clearDailyForSess.run(rec.session_uid);
+          for (const dv of dailyMap.values()) {
+            upsertDaily.run(
+              rec.session_uid, dv.dayKey, dv.model, rec.platform,
+              dv.turns, Math.round(dv.inTok), Math.round(dv.caTok), Math.round(dv.ouTok),
+              Number(dv.costU.toFixed(5))
+            );
+          }
+        }
 
         if (phaseSplit) {
           const pBind = {};

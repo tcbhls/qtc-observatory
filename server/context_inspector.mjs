@@ -680,6 +680,37 @@ export function inspectSessionContext(db, sessionUid) {
   const totalTreeCost = Number((Number(row.weighted_cost_units || 0) + subCostSum).toFixed(3));
   const burnUh = Number((totalTreeCost / Math.max(0.02, execMin / 60.0)).toFixed(2));
 
+  // 统计该对话（含全部派生子代理）内每个模型实际消耗的 Token 明细，保证总 Token 与分模型加和 100% 严丝合缝
+  let modelRows = [];
+  try {
+    modelRows = db.prepare(`
+      SELECT d.model_name, SUM(d.turns) AS turns,
+             SUM(d.input_tokens) AS input_tokens,
+             SUM(d.cache_read_tokens) AS cache_read_tokens,
+             SUM(d.output_tokens) AS output_tokens,
+             SUM(d.weighted_cost_u) AS cost_u
+      FROM daily_token_usage d
+      JOIN sessions s ON s.session_uid = d.session_uid
+      WHERE s.session_uid = ? OR s.parent_uid = ?
+      GROUP BY d.model_name
+      ORDER BY (SUM(d.input_tokens) + SUM(d.cache_read_tokens) + SUM(d.output_tokens)) DESC
+    `).all(sessionUid, sessionUid);
+  } catch {}
+
+  const treeTokAgg = db.prepare(`
+    SELECT COALESCE(SUM(input_tokens), 0) AS in_tok,
+           COALESCE(SUM(cache_read_tokens), 0) AS ca_tok,
+           COALESCE(SUM(output_tokens), 0) AS out_tok,
+           COALESCE(SUM(weighted_cost_units), 0) AS cost_u
+    FROM sessions
+    WHERE session_uid = ? OR parent_uid = ?
+  `).get(sessionUid, sessionUid);
+
+  const treeInputTokens = Number(treeTokAgg?.in_tok || row.input_tokens || 0);
+  const treeCacheTokens = Number(treeTokAgg?.ca_tok || row.cache_read_tokens || 0);
+  const treeOutputTokens = Number(treeTokAgg?.out_tok || row.output_tokens || 0);
+  const totalSessTokens = treeInputTokens + treeCacheTokens + treeOutputTokens;
+
   // 下采样超长轨迹点（最多传 260 个点给前端 SVG，保留全部峰值与压缩拐点）
   let compactTraj = traj;
   if (traj.length > 260) {
@@ -713,6 +744,23 @@ export function inspectSessionContext(db, sessionUid) {
       current_ctx_k: currentCtxK,
       mean_ctx_k: row.mean_ctx_k,
       max_ctx_k: Number(maxCtxK.toFixed(2)),
+      input_tokens: treeInputTokens,
+      cache_read_tokens: treeCacheTokens,
+      output_tokens: treeOutputTokens,
+      total_tokens: totalSessTokens,
+      models_used: modelRows.map((m) => {
+        const tot = Number(m.input_tokens || 0) + Number(m.cache_read_tokens || 0) + Number(m.output_tokens || 0);
+        return {
+          model_name: m.model_name,
+          turns: Number(m.turns || 0),
+          total_tokens: tot,
+          share_pct: totalSessTokens > 0 ? Number(((tot * 100) / totalSessTokens).toFixed(1)) : 0,
+          input_tokens: Number(m.input_tokens || 0),
+          cache_read_tokens: Number(m.cache_read_tokens || 0),
+          output_tokens: Number(m.output_tokens || 0),
+          cost_u: Number(Number(m.cost_u || 0).toFixed(3)),
+        };
+      }),
       cost_u: totalTreeCost,
       burn_uh: burnUh,
       exec_min: execMin,
