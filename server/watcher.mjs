@@ -20,11 +20,17 @@ export function createRealtimeAgentWatcher(dataDir, onDetectedChange) {
     { name: 'antigravity', dir: join(HOME, '.gemini', 'antigravity', 'brain'), recursive: true },
     { name: 'agy-rename', dir: join(HOME, '.gemini', 'antigravity', 'annotations'), recursive: false },
     { name: 'agy-summary', dir: join(HOME, '.gemini', 'antigravity'), recursive: false },
+    ...(process.env.DSH_HOME ? [{ name: 'dsh-env', dir: join(process.env.DSH_HOME, 'sessions'), recursive: true }] : []),
     { name: 'dsh', dir: join(HOME, '.dsh', 'sessions'), recursive: true },
+    { name: 'dsh-legacy', dir: join(HOME, '.deepseek', 'sessions'), recursive: true },
+    { name: 'dsh-title', dir: join(HOME, '.dsh', 'storages', 'session_projcache', 'sessions'), recursive: false },
     { name: 'claude-code', dir: join(HOME, '.claude', 'projects'), recursive: true },
+    { name: 'claude-xdg', dir: join(HOME, '.config', 'claude', 'projects'), recursive: true },
     { name: 'claude-meta', dir: join(HOME, '.claude', 'sessions'), recursive: false },
     { name: 'codex', dir: join(HOME, '.codex', 'sessions'), recursive: true },
     { name: 'codex-rename', dir: join(HOME, '.codex'), recursive: false },
+    { name: 'workbuddy', dir: join(HOME, '.workbuddy', 'projects'), recursive: true },
+    { name: 'opencode', dir: join(HOME, '.local', 'share', 'opencode'), recursive: false },
     { name: 'custom', dir: join(dataDir, 'dropin'), recursive: true },
   ];
 
@@ -38,7 +44,8 @@ export function createRealtimeAgentWatcher(dataDir, onDetectedChange) {
     if (srcName === 'agy-rename') return f.endsWith('.pbtxt');
     if (srcName === 'agy-summary') return f.startsWith('conversation_summaries.db');
     if (srcName === 'codex-rename') return f === 'session_index.jsonl';
-    if (srcName === 'claude-meta') return f.endsWith('.json') || f.endsWith('.jsonl');
+    if (srcName === 'claude-meta' || srcName === 'dsh-title') return f.endsWith('.json') || f.endsWith('.jsonl');
+    if (srcName === 'opencode') return f.startsWith('opencode.db');
     return f.endsWith('.jsonl') || f.endsWith('.zstd');
   }
 

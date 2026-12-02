@@ -12,8 +12,8 @@
     <header class="topbar">
       <div class="brand">
         <h1>QTC 观测中心</h1>
-        <span class="ver">v1.7</span>
-        <span class="dot-live" id="liveDot" title="零干扰只读监听中"></span>
+        <span class="ver">v1.8</span>
+        <span class="dot-live" id="liveDot" title="100% 零介入被动只读监听"></span>
         <span class="live-hint" id="liveStatusText">实时监听中</span>
       </div>
 
@@ -21,9 +21,11 @@
         <select id="platformFilter" aria-label="筛选平台">
           <option value="all">全部平台</option>
           <option value="antigravity">Antigravity</option>
-          <option value="dsh">DeepSeek (DSH)</option>
-          <option value="codex">OpenAI Codex</option>
+          <option value="dsh">DeepSeek (DSH v0~v4)</option>
           <option value="claude-code">Claude Code</option>
+          <option value="codex">OpenAI Codex</option>
+          <option value="workbuddy">WorkBuddy</option>
+          <option value="opencode">OpenCode</option>
           <option value="custom">Custom</option>
         </select>
         <button id="btnTheme" class="btn" title="切换浅色 / 深色外观">外观</button>
@@ -55,7 +57,7 @@
           <div class="card-head split">
             <div>
               <h2>各模型 Token 消耗分类</h2>
-              <p>按推理步真实发生时间精确归集每个模型的输入、缓存重读与输出 Token。</p>
+              <p>100% 零介入只读 · 对标 ccusage 请求级去重 + DSH 初版(v0)~v4 驼峰精确校验。</p>
             </div>
             <div class="seg" id="modelPeriodSeg">
               <button class="seg-item active" data-mp="today">今日</button>
@@ -65,6 +67,7 @@
               <button class="seg-item" data-mp="all" title="含已清理对话的永久历史累计">历史总计</button>
             </div>
           </div>
+          <div id="modelPeriodTotalBar" class="period-total-bar"></div>
           <div class="table-wrap">
             <table class="minimal-table" id="modelTokenTable">
               <thead>
@@ -80,6 +83,7 @@
                 </tr>
               </thead>
               <tbody></tbody>
+              <tfoot id="modelTokenFoot"></tfoot>
             </table>
           </div>
         </div>

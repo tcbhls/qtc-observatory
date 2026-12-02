@@ -330,7 +330,7 @@ if (IS_DAEMON) {
 
   const server = new McpServer({
     name: 'qtc-observatory',
-    version: '1.7.0',
+    version: '1.8.0',
   });
 
   registerAppResource(
@@ -381,7 +381,7 @@ if (IS_DAEMON) {
         content: [
           {
             type: 'text',
-            text: `已打开 QTC 观测中心 v1.7.0（支持日/周/月/年及各模型 Token 监测、多维排序与已删对话 3 天自动清理，当前在列 ${payload.kpis.total_sessions} 个会话）。`,
+            text: `已打开 QTC 观测中心 v1.8.0（100% 零介入被动采集 · 对标 ccusage 请求级去重 + DSH 初版v0~v4 全代驼峰校验，当前在列 ${payload.kpis.total_sessions} 个会话）。`,
           },
         ],
         structuredContent: payload,

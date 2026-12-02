@@ -1,8 +1,8 @@
-# QTC Observatory v1.7 — 极简跨 AI Agent Token 用量、上下文与效率监测中心
+# QTC Observatory v1.8 — 零介入高精度跨 AI Agent Token 遥测与上下文监测中心
 
-**QTC Observatory** 是一款遵循 **100% 物理级零干扰原则（Zero-Interference Principle）** 的极简跨平台 AI Agent 实时遥测监测工具（支持 Google Antigravity 原生侧栏/全屏面板、全天候无头守护进程 `daemon` 及本地实时 Web 看板）。
+**QTC Observatory** 是一款遵循 **100% 物理级零介入原则（Zero-Interference Principle）** 的极简跨平台 AI Agent 实时遥测监测工具（支持 Google Antigravity、DeepSeek Harness **初版 v0 ~ v4 全代次**、Claude Code、OpenAI Codex、WorkBuddy 与 OpenCode）。
 
-v1.7 采用**浅色/深色自适应极简风格**，按推理步时间戳精确统计**「今日 · 本周 · 本月 · 本年」Token 用量**与**各模型 Token 消耗分类榜**（历史累计总 Token 永久入账保留、退居辅助参考）；支持对话列表按**上下文消耗、总 Token、烧钱功率、轮数、质量分**等多维排序，并对已删除对话实行 **3 天（72 小时）回溯保留后自动移出监测列表**（其已消耗历史 Token 永久保留不丢失）。
+v1.8 吸收并超越 GitHub 高星方案（`ryoppippi/ccusage`、`junhoyeo/tokscale`）的核心精确度设计：采用 **`message.id + requestId` 请求级分块去重**、**`totalTokens` 恒等式四桶缓存自适应剥离**、**DSH `v0`(`session.jsonl`)~`v4`(`.jsonl.zstd`) 全代次发现与驼峰 `usage` + `compaction/summary` 精确入账**（兼容 Node `<22.15` 环境），并在「各模型 Token 消耗分类」与顶栏提供清晰的**「今日 / 本周 / 本月 / 本年 / 历史总计」汇总大数字**与 3 天删档自动清理机制。
 
 ---
 

@@ -23,6 +23,8 @@ const PLATFORM_LABELS = {
   dsh: 'DSH',
   'claude-code': 'Claude',
   codex: 'Codex',
+  workbuddy: 'WorkBuddy',
+  opencode: 'OpenCode',
   custom: 'Custom',
 };
 
@@ -31,6 +33,8 @@ const PLATFORM_COLORS = {
   dsh: '#7c3aed',
   'claude-code': '#d97706',
   codex: '#059669',
+  workbuddy: '#0891b2',
+  opencode: '#4f46e5',
   custom: '#db2777',
 };
 
@@ -202,9 +206,9 @@ function renderTokenOverviewStrip(data) {
       <div class="s-sub">${yr.active_sessions} 对话 · ${yr.turns} 轮 · ${yr.cost_u} U</div>
     </div>
     <div class="stat-card">
-      <div class="s-label" style="display:flex;justify-content:space-between;gap:4px">
+      <div class="s-label" style="display:flex;justify-content:space-between;align-items:baseline;gap:4px">
         <span>近 7 日趋势</span>
-        <span style="color:var(--fg-muted);font-weight:400;font-size:11px" title="永久保留账本（含已自动清理的删档对话）">历史 ${fmtTokens(allTok)}</span>
+        <span style="color:var(--fg);font-weight:600;font-size:12px" title="永久保留账本（含已自动清理的删档对话）">历史总计 ${fmtTokens(allTok)}</span>
       </div>
       <div class="mini-bars">${barsHtml}</div>
     </div>
@@ -217,15 +221,56 @@ function renderOverviewTab(data) {
   document.getElementById('alertCountPill').textContent = String(k.sesame_alert_count || 0);
 
   let modelList = [];
-  if (currentModelPeriod === 'today') modelList = tp.today?.by_model || [];
-  else if (currentModelPeriod === 'week') modelList = tp.this_week?.by_model || [];
-  else if (currentModelPeriod === 'month') modelList = tp.this_month?.by_model || [];
-  else if (currentModelPeriod === 'year') modelList = tp.this_year?.by_model || [];
-  else modelList = tp.all_time_models || [];
+  let periodTitle = '今日';
+  let periodSummaryObj = tp.today || {};
+  if (currentModelPeriod === 'today') {
+    modelList = tp.today?.by_model || [];
+    periodTitle = `今日 (${tp.today_key || ''})`;
+    periodSummaryObj = tp.today || {};
+  } else if (currentModelPeriod === 'week') {
+    modelList = tp.this_week?.by_model || [];
+    periodTitle = '本周 (周一至今)';
+    periodSummaryObj = tp.this_week || {};
+  } else if (currentModelPeriod === 'month') {
+    modelList = tp.this_month?.by_model || [];
+    periodTitle = `本月 (${tp.month_key || ''})`;
+    periodSummaryObj = tp.this_month || {};
+  } else if (currentModelPeriod === 'year') {
+    modelList = tp.this_year?.by_model || [];
+    periodTitle = `本年 (${tp.year_key || ''}全年)`;
+    periodSummaryObj = tp.this_year || {};
+  } else {
+    modelList = tp.all_time_models || [];
+    periodTitle = '历史累计总计';
+    periodSummaryObj = tp.all_time || {};
+  }
+
+  const sumTurns = modelList.reduce((a, m) => a + (m.turns || 0), 0);
+  const sumIn = modelList.reduce((a, m) => a + (m.input_tokens || 0), 0);
+  const sumCa = modelList.reduce((a, m) => a + (m.cache_read_tokens || 0), 0);
+  const sumOu = modelList.reduce((a, m) => a + (m.output_tokens || 0), 0);
+  const sumTot = periodSummaryObj.total_tokens ?? (sumIn + sumCa + sumOu);
+  const sumCost = Number((periodSummaryObj.cost_u ?? modelList.reduce((a, m) => a + (m.cost_u || 0), 0)).toFixed(2));
+
+  const ptBar = document.getElementById('modelPeriodTotalBar');
+  if (ptBar) {
+    ptBar.innerHTML = `
+      <div class="pt-main">
+        <span class="pt-lbl">${escapeHtml(periodTitle)}总消耗：</span>
+        <span class="pt-big">${fmtTokens(sumTot)}</span>
+        <span class="pt-detail">（共 ${modelList.length} 个模型 · ${sumTurns.toLocaleString()} 轮）</span>
+      </div>
+      <div class="pt-detail">
+        新增输入 <strong>${fmtTokens(sumIn)}</strong> · 缓存重读 <strong>${fmtTokens(sumCa)}</strong> · 模型输出 <strong>${fmtTokens(sumOu)}</strong> · 折算 <strong>${sumCost} U</strong>
+      </div>
+    `;
+  }
 
   const mBody = document.querySelector('#modelTokenTable tbody');
+  const mFoot = document.getElementById('modelTokenFoot');
   if (!modelList.length) {
     mBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--fg-muted);padding:20px">该时间段暂无模型调用记录</td></tr>`;
+    if (mFoot) mFoot.innerHTML = '';
   } else {
     mBody.innerHTML = modelList.map((m) => `
       <tr>
@@ -244,6 +289,20 @@ function renderOverviewTab(data) {
         <td class="num">${m.cost_u} U</td>
       </tr>
     `).join('');
+    if (mFoot) {
+      mFoot.innerHTML = `
+        <tr>
+          <td>合计（${escapeHtml(periodTitle)}）</td>
+          <td><span class="tag">${modelList.length} 个模型</span></td>
+          <td class="num">${sumTurns.toLocaleString()} 轮</td>
+          <td class="num">${fmtTokens(sumIn)}</td>
+          <td class="num">${fmtTokens(sumCa)}</td>
+          <td class="num">${fmtTokens(sumOu)}</td>
+          <td class="num"><strong>${fmtTokens(sumTot)}</strong> (100%)</td>
+          <td class="num">${sumCost} U</td>
+        </tr>
+      `;
+    }
   }
 
   const days = [...(tp.last_7_days || [])].reverse();
@@ -1264,7 +1323,7 @@ async function boot() {
   }
 
   try {
-    mcpApp = new App({ name: 'QTC Observatory', version: '1.7.0' }, {});
+    mcpApp = new App({ name: 'QTC Observatory', version: '1.8.0' }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent?.kpis) renderAll(result.structuredContent);
     };

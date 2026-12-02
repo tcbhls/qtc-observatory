@@ -1,8 +1,9 @@
-// QTC Observatory v1.4.0 — 跨 AI Agent 零干扰只读采集、五维证据累积型任务完成质量(Q_task)评估与因果切片引擎
-// 原生只读采集支持: Antigravity, DeepSeek Harness (DSH .zstd), Claude Code, OpenAI Codex, Custom Drop-in JSONL
-// 严格保证：所有外部日志均以只读方式读取，绝不修改、加锁或干扰任何正在运行的 AI Agent。
+// QTC Observatory v1.8.0 — 零侵入跨 AI Agent 高精度 Token 遥测采集与生命周期引擎
+// 对标并超越 ryoppippi/ccusage 与 tokscale：100% 被动只读、请求级(msgId+reqId)去重、四桶缓存计费、全代次 DSH (v0初版~v4) 兼容
+// 原生只读支持: Antigravity, DeepSeek Harness (DSH v0~v4 .jsonl/.zstd), Claude Code, OpenAI Codex, WorkBuddy, OpenCode, Custom JSONL
 import { DatabaseSync } from 'node:sqlite';
-import { zstdDecompressSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -14,9 +15,78 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 const HOME = homedir();
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 export const DELETED_RETENTION_DAYS = 3;
 const DELETED_RETENTION_SEC = DELETED_RETENTION_DAYS * 86400;
+
+/**
+ * 跨 Node 版本安全读取 .zstd 或纯文本会话日志（兼容 Node <22.15 环境，防止静态导入报错导致 DSH 全灭）
+ */
+export function readMaybeZstdText(filePath) {
+  const buf = readFileSync(filePath);
+  if (!filePath.endsWith('.zstd')) return buf.toString('utf8');
+  if (typeof zlib.zstdDecompressSync === 'function') {
+    return zlib.zstdDecompressSync(buf).toString('utf8');
+  }
+  try {
+    return execFileSync('zstd', ['-d', '-q', '-c', filePath], {
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 128 * 1024 * 1024,
+      timeout: 10000,
+    });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 统一跨平台 Usage 归一化器（兼容 Anthropic 蛇形、DSH 驼峰、DeepSeek 官方 API、OpenAI/WorkBuddy 包含式缓存口径）
+ * 通过 totalTokens 恒等式自动识别 inputTokens 是否已包含 cached_tokens，确保零重算、零漏算！
+ */
+export function extractNormalizedUsage(u) {
+  if (!u || typeof u !== 'object') return null;
+  const rawIn = Number(
+    u.inputTokens ?? u.input_tokens ?? u.prompt_cache_miss_tokens ?? u.prompt_tokens ?? 0
+  );
+  const nestedCached = Array.isArray(u.inputTokensDetails)
+    ? Number(u.inputTokensDetails[0]?.cached_tokens || 0)
+    : Number(u.prompt_tokens_details?.cached_tokens || 0);
+  const cacheRead = Number(
+    u.cacheReadTokens ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens ?? nestedCached ?? 0
+  );
+  const cacheWrite = Number(
+    u.cacheWriteTokens ?? u.cacheCreationTokens ?? u.cache_creation_input_tokens ?? 0
+  );
+  const out = Number(
+    u.outputTokens ?? u.output_tokens ?? u.completion_tokens ?? 0
+  );
+  const repTotal = Number(u.totalTokens ?? u.total_tokens ?? 0);
+
+  if (rawIn + cacheRead + cacheWrite + out + repTotal <= 0) return null;
+
+  // 若服务商采用 OpenAI/WorkBuddy 口径（totalTokens === rawIn + out 且 rawIn >= cacheRead > 0），自动剥离已含缓存部分
+  let freshIn = rawIn;
+  if (u.prompt_cache_miss_tokens === undefined && cacheRead > 0 && rawIn >= cacheRead) {
+    if (
+      (repTotal > 0 && Math.abs((rawIn + out) - repTotal) <= 4 && Math.abs((rawIn + cacheRead + out) - repTotal) > 8) ||
+      nestedCached > 0 ||
+      u.cached_input_tokens !== undefined
+    ) {
+      freshIn = Math.max(0, rawIn - cacheRead);
+    }
+  }
+
+  return {
+    freshIn,
+    cacheWrite,
+    inputTotal: freshIn + cacheWrite,
+    cacheRead,
+    output: out,
+    // 缓存写入按 Anthropic/ccusage 标准 1.25x 计入原始成本当量
+    rawCostM: (freshIn * 1.0 + cacheWrite * 1.25 + cacheRead * 0.20 + out * 5.0) / 1e6,
+  };
+}
 
 function toLocalDayKey(tsSec) {
   if (!tsSec || tsSec <= 0) return '';
@@ -36,17 +106,18 @@ function cleanModelName(rawModel = '', platform = '') {
   return m;
 }
 
-function addDailyBucket(dailyMap, tsSec, modelName, platform, inp, cac, out, mult = 1.0) {
+function addDailyBucket(dailyMap, tsSec, modelName, platform, inp, cac, out, mult = 1.0, cacheWrite = 0) {
   const dk = toLocalDayKey(tsSec);
   if (!dk) return;
   const mdl = cleanModelName(modelName, platform);
   const key = `${dk}||${mdl}`;
   const prev = dailyMap.get(key) || { dayKey: dk, model: mdl, turns: 0, inTok: 0, caTok: 0, ouTok: 0, costU: 0 };
+  const freshPart = Math.max(0, Number(inp || 0) - Number(cacheWrite || 0));
   prev.turns += 1;
   prev.inTok += Number(inp || 0);
   prev.caTok += Number(cac || 0);
   prev.ouTok += Number(out || 0);
-  prev.costU += ((Number(inp || 0) + 0.2 * Number(cac || 0) + 5.0 * Number(out || 0)) / 1e6) * (mult || 1.0);
+  prev.costU += ((freshPart * 1.0 + Number(cacheWrite || 0) * 1.25 + 0.2 * Number(cac || 0) + 5.0 * Number(out || 0)) / 1e6) * (mult || 1.0);
   dailyMap.set(key, prev);
 }
 
@@ -188,6 +259,36 @@ export function loadLiveExternalTitles() {
             titleMap.set(`claude:${sid}`, {
               displayName: String(nm).trim(), parentUid: '', agentName: '', workspacePath: o.cwd || '',
               archived: Boolean(o.archived), starred: Boolean(o.starred), lastViewSec: 0, annMtimeMs: 0,
+            });
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  // 4. DSH storages/session_projcache/sessions/*.json (实时获取 DSH 会话缓存标题与工作目录)
+  const dshHomes = [...new Set([process.env.DSH_HOME, join(HOME, '.dsh'), join(HOME, '.deepseek')].filter(Boolean))];
+  for (const dh of dshHomes) {
+    const pcDir = join(dh, 'storages', 'session_projcache', 'sessions');
+    if (!existsSync(pcDir)) continue;
+    try {
+      for (const fn of readdirSync(pcDir)) {
+        if (!fn.endsWith('.json')) continue;
+        try {
+          const o = JSON.parse(readFileSync(join(pcDir, fn), 'utf8'));
+          const sid = basename(fn, '.json');
+          const tVal = o.record?.rows?.title?.val || o.values?.title || '';
+          const cwdVal = o.record?.identity?.cwd || '';
+          if (sid && (tVal || cwdVal)) {
+            titleMap.set(`dsh:${sid}`, {
+              displayName: String(tVal || '').trim(),
+              parentUid: '',
+              agentName: '',
+              workspacePath: String(cwdVal || ''),
+              archived: false,
+              starred: false,
+              lastViewSec: 0,
+              annMtimeMs: 0,
             });
           }
         } catch {}
@@ -1392,21 +1493,22 @@ function parseAntigravityFile(filePath, cid, extMeta = null) {
   return { rec, turns, phaseSplit, dailyMap };
 }
 
-/** 2. 解析 DSH session.v4.jsonl(.zstd) */
+/** 2. 解析全代次 DSH (v0初版 session.jsonl / v1 / v2 / v3 / v4 .jsonl.zstd) — 精确提取驼峰 usage 与压缩摘要计费 */
 function parseDshFile(filePath) {
   let rawText = '';
   try {
-    const buf = readFileSync(filePath);
-    rawText = filePath.endsWith('.zstd') ? zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8');
+    rawText = readMaybeZstdText(filePath);
   } catch {
     return null;
   }
+  if (!rawText) return null;
 
   let sessionId = basename(dirname(filePath));
+  if (!sessionId || sessionId === 'sessions') sessionId = basename(filePath).replace(/\.(?:v\d+\.)?jsonl(?:\.zstd)?$/i, '');
   let parentUid = '', isSub = 0, cwd = '', title = '', modelName = 'deepseek-dsh';
   let userTurns = 0, negTurns = 0, plannerTurns = 0, toolCalls = 0, singleToolTurns = 0;
   let cmdTotal = 0, cmdFailed = 0, fileEdits = 0, imageReads = 0, compactions = 0;
-  let runningCtxTokens = 0, inSum = 0, caSum = 0, ouSum = 0;
+  let runningCtxTokens = 0, inSum = 0, caSum = 0, ouSum = 0, estInFallback = 0;
   let exactUsageFound = false, llmSec = 0, syncSec = 0;
   let startTs = null, endTs = null, lastStepStartSec = null, lastNegTs = 0, lastUserTs = 0, lastCmdOk = true;
   let hasEdited = false, hasProduced = false;
@@ -1426,38 +1528,63 @@ function parseDshFile(filePath) {
     if (!t) continue;
     let o;
     try { o = JSON.parse(t); } catch { continue; }
-    const ts = parseIsoSec(o.time || o.createdAt);
+    const ts = parseIsoSec(o.time ?? o.createdAt ?? o.timestamp);
     if (ts !== null) {
       if (startTs === null || ts < startTs) startTs = ts;
       if (endTs === null || ts > endTs) endTs = ts;
+    }
+
+    // 兼容极早期无 type 顶层 header（如首行 {"version":0|1|2|3|4,"id":"..."}）
+    if (!o.type && o.id && o.version !== undefined) {
+      sessionId = String(o.id);
+      if (o.cwd) cwd = String(o.cwd);
+      if (o.parentSession) { parentUid = `dsh:${o.parentSession}`; isSub = 1; }
+      else if (Number(o.delegationDepth || 0) > 0 || o.origin === 'subagent') isSub = 1;
+      continue;
     }
 
     const tp = o.type || '';
     const d = o.data || {};
 
     if (tp === 'session') {
-      if (o.id) sessionId = String(o.id);
-      if (o.cwd) cwd = String(o.cwd);
-      if (o.parentSession) { parentUid = `dsh:${o.parentSession}`; isSub = 1; }
-      else if (Number(o.delegationDepth || 0) > 0) isSub = 1;
+      if (o.id || d.id) sessionId = String(o.id || d.id);
+      if (o.cwd || d.cwd) cwd = String(o.cwd || d.cwd);
+      const pSess = o.parentSession || d.parentSession;
+      if (pSess) { parentUid = `dsh:${pSess}`; isSub = 1; }
+      else if (Number(o.delegationDepth ?? d.delegationDepth ?? 0) > 0 || (o.origin || d.origin) === 'subagent') isSub = 1;
     } else if (tp === 'model/selection' || tp === 'request/context') {
       if (d.model) modelName = `${d.provider ? d.provider + '/' : ''}${d.model}`;
     } else if (tp === 'session/title' && d.title) {
-      // 不设 !title 限制：用户在 DSH 中每次重命名都会追加新的 session/title 事件，取最新一次！
       title = String(d.title).slice(0, 140);
-    } else if (tp.includes('compaction') || tp.includes('summary/replace')) {
+    } else if (tp === 'compaction/summary') {
       compactions++;
       runningCtxTokens = Math.floor(runningCtxTokens * 0.35);
+      // 压缩摘要自身也是一次真实计费的大模型推理调用（常消耗 150k~300k Token！）
+      const compModel = d.model ? `${d.provider ? d.provider + '/' : ''}${d.model}` : modelName;
+      const normU = extractNormalizedUsage(d.usage);
+      if (normU) {
+        exactUsageFound = true;
+        inSum += normU.inputTotal;
+        caSum += normU.cacheRead;
+        ouSum += normU.output;
+        const { mult: cMult } = resolveModelPricing(compModel, 'dsh');
+        addDailyBucket(dailyMap, ts || endTs || startTs, compModel, 'dsh', normU.inputTotal, normU.cacheRead, normU.output, cMult, normU.cacheWrite);
+      }
+    } else if (tp.includes('compaction') || tp.includes('summary/replace')) {
+      if (tp === 'compaction/end' || tp === 'summary/replace') {
+        compactions++;
+        runningCtxTokens = Math.floor(runningCtxTokens * 0.35);
+      }
     } else if (tp === 'step/start') {
       lastStepStartSec = ts;
     } else if (tp === 'system/message') {
       const tok = estimateTokensFromText(JSON.stringify(d.message || d));
       runningCtxTokens += tok;
-      inSum += tok;
+      estInFallback += tok;
     } else if (tp === 'user/message') {
       userTurns++;
       if (ts !== null && ts > lastUserTs) lastUserTs = ts;
-      const rawStr = JSON.stringify(d.content || d.message || '');
+      const rawStr = JSON.stringify(d.content || d.message || d || '');
       if (rawStr.includes('image/')) imageReads++;
       const txtMatch = /"text"\s*:\s*"([^"]{2,300})"/.exec(rawStr);
       const cleanU = txtMatch ? txtMatch[1].replace(/\\n/g, ' ') : rawStr.slice(0, 200);
@@ -1472,7 +1599,7 @@ function parseDshFile(filePath) {
       }
       const tok = estimateTokensFromText(rawStr);
       runningCtxTokens += tok;
-      inSum += tok;
+      estInFallback += tok;
     } else if (tp === 'assistant/message') {
       plannerTurns++;
       if (ts !== null) plannerTimestamps.push(ts);
@@ -1480,22 +1607,25 @@ function parseDshFile(filePath) {
       stepToolCounter.set(stepKey, 0);
 
       const msgStr = JSON.stringify(d.message || '');
-      const outTok = Number(d.usage?.output_tokens || d.message?.usage?.output_tokens || estimateTokensFromText(msgStr));
+      const normU = extractNormalizedUsage(d.usage || d.message?.usage || o.usage);
       const { mult: dshStepMult } = resolveModelPricing(modelName, 'dsh');
-      if (d.usage?.input_tokens || d.message?.usage?.input_tokens) {
+      let stepOutTok = 0;
+
+      if (normU) {
         exactUsageFound = true;
-        const u = d.usage || d.message.usage;
-        const inp = Number(u.input_tokens || 0);
-        const cac = Number(u.cache_read_input_tokens || u.cached_tokens || 0);
-        inSum += inp; caSum += cac; ouSum += outTok;
-        ctxArr.push(inp + cac);
-        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'dsh', inp, cac, outTok, dshStepMult);
+        stepOutTok = normU.output;
+        inSum += normU.inputTotal;
+        caSum += normU.cacheRead;
+        ouSum += normU.output;
+        ctxArr.push(normU.inputTotal + normU.cacheRead);
+        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'dsh', normU.inputTotal, normU.cacheRead, normU.output, dshStepMult, normU.cacheWrite);
       } else {
+        stepOutTok = estimateTokensFromText(msgStr);
         caSum += runningCtxTokens;
-        ouSum += outTok;
+        ouSum += stepOutTok;
         ctxArr.push(runningCtxTokens);
-        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'dsh', 0, runningCtxTokens, outTok, dshStepMult);
-        runningCtxTokens += outTok;
+        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'dsh', 0, runningCtxTokens, stepOutTok, dshStepMult);
+        runningCtxTokens += stepOutTok;
       }
 
       if (lastStepStartSec !== null && ts !== null && ts >= lastStepStartSec && ts - lastStepStartSec <= 300) {
@@ -1504,15 +1634,16 @@ function parseDshFile(filePath) {
         if (turns.length < 100) {
           const { tier, mult } = resolveModelPricing(modelName, 'dsh');
           const curCtx = ctxArr[ctxArr.length - 1] || 0;
+          const stepRawCost = normU ? normU.rawCostM : ((0.2 * curCtx + 5.0 * stepOutTok) / 1e6);
           turns.push({
             turn_idx: plannerTurns,
             platform: 'dsh',
             model_tier: tier,
             ctx_k: Number((curCtx / 1000).toFixed(2)),
-            out_k: Number((outTok / 1000).toFixed(3)),
+            out_k: Number((stepOutTok / 1000).toFixed(3)),
             llm_sec: Number(dt.toFixed(2)),
             n_tools: 1,
-            step_cost_u: Number((mult * (0.2 * curCtx + 5.0 * outTok) / 1e6).toFixed(5)),
+            step_cost_u: Number((mult * stepRawCost).toFixed(5)),
           });
         }
       }
@@ -1554,12 +1685,12 @@ function parseDshFile(filePath) {
         pendingTools.set(d.callId, { ts, isCmd: false });
       }
     } else if (tp === 'tool/result') {
-      const cidCall = d.message?.toolCallId || d.callId;
+      const cidCall = d.message?.source?.callId || d.message?.toolCallId || d.callId;
       const prev = pendingTools.get(cidCall);
       const resStr = JSON.stringify(d.message?.content || '');
       const tok = estimateTokensFromText(resStr);
       runningCtxTokens += tok;
-      if (!exactUsageFound) inSum += tok;
+      estInFallback += tok;
 
       if (prev) {
         if (prev.ts !== null && ts !== null && ts >= prev.ts && ts - prev.ts <= 600) {
@@ -1579,6 +1710,8 @@ function parseDshFile(filePath) {
       }
     }
   }
+
+  if (!exactUsageFound) inSum += estInFallback;
 
   if (plannerTurns === 0) return null;
   for (const cnt of stepToolCounter.values()) {
@@ -1658,7 +1791,7 @@ function parseDshFile(filePath) {
   return { rec, turns, phaseSplit: null, dailyMap };
 }
 
-/** 3. 解析 Claude Code JSONL */
+/** 3. 解析 Claude Code JSONL — 严格对标 ryoppippi/ccusage 以 message.id + requestId 复合键去重分块日志 */
 function parseClaudeFile(filePath) {
   const lines = readFileSync(filePath, 'utf8').split('\n').filter(Boolean);
   if (!lines.length) return null;
@@ -1678,9 +1811,27 @@ function parseClaudeFile(filePath) {
   const turns = [];
   const dailyMap = new Map();
 
-  for (const line of lines) {
+  // 第一遍：找出每个 (message.id : requestId) 的最后一行索引（避免 thinking/text/tool_use 多行分块重复累加 2~5 倍 Token，且取流式完成后的最终 output_tokens）
+  const parsedObjs = [];
+  const lastIdxByReqKey = new Map();
+  for (let idx = 0; idx < lines.length; idx++) {
     let o;
-    try { o = JSON.parse(line); } catch { continue; }
+    try { o = JSON.parse(lines[idx]); } catch { continue; }
+    const msg = o.message || {};
+    if (o.type === 'assistant' && msg.role === 'assistant') {
+      const mId = msg.id || '';
+      const rId = o.requestId || '';
+      if (mId || rId) {
+        lastIdxByReqKey.set(`${mId}:${rId}`, parsedObjs.length);
+      }
+    }
+    parsedObjs.push(o);
+  }
+
+  const toolsCountByReqKey = new Map();
+
+  for (let i = 0; i < parsedObjs.length; i++) {
+    const o = parsedObjs[i];
     const ts = parseIsoSec(o.timestamp);
     if (ts !== null) {
       if (startTs === null || ts < startTs) startTs = ts;
@@ -1720,73 +1871,86 @@ function parseClaudeFile(filePath) {
     } else if (o.type === 'assistant' && msg.role === 'assistant') {
       const m = msg.model || '';
       if (m && m !== '<synthetic>') modelName = m;
-      const u = msg.usage || {};
-      let inp = Number(u.input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
-      let cac = Number(u.cache_read_input_tokens || 0);
-      let out = Number(u.output_tokens || 0);
-      const rawContentStr = JSON.stringify(msg.content || '');
-      if (inp + cac + out === 0 && rawContentStr.length > 10) {
-        out = estimateTokensFromText(rawContentStr);
-        inp = Math.max(1200, out * 2);
-      }
-      if (inp + cac + out > 0) {
-        plannerTurns++;
-        if (ts !== null) plannerTimestamps.push(ts);
-        inSum += inp; caSum += cac; ouSum += out;
-        ctxArr.push(inp + cac);
-        const { mult: clStepMult } = resolveModelPricing(modelName, 'claude-code');
-        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'claude-code', inp, cac, out, clStepMult);
 
-        const cArr = Array.isArray(msg.content) ? msg.content : [];
-        let tInTurn = 0;
-        for (const blk of cArr) {
-          if (blk && blk.type === 'tool_use') {
-            tInTurn++;
-            toolCalls++;
-            const tn = String(blk.name || '').toLowerCase();
-            const rawArgs = JSON.stringify(blk.input || '');
-            if (tn.includes('edit') || tn.includes('write')) {
-              fileEdits++;
-              hasEdited = true;
-              hasProduced = true;
-            } else if (tn.includes('bash')) {
-              cmdTotal++;
-              hasProduced = true;
-              pendingCmdMeta = {
-                afterEdit: hasEdited,
-                isVer: VERIFY_CMD_RE.test(rawArgs),
-                isShip: SHIP_CMD_RE.test(rawArgs),
-              };
-            } else if (tn.includes('read') && hasProduced && MEDIA_EXT_RE.test(rawArgs)) {
-              inspectedOutputMedia = true;
-            } else if (tn.includes('task') || tn.includes('agent')) {
-              usedSubagentVerify = true;
-            } else if (tn.includes('todo')) {
-              const sts = [...rawArgs.matchAll(/"status"\s*:\s*"([^"]+)"/g)].map((x) => x[1]);
-              if (sts.length) {
-                allStepsDone = sts.every((x) => x === 'completed' || x === 'done');
-                hasUnfinishedSteps = sts.some((x) => x === 'in_progress' || x === 'pending');
-              }
+      // 工具调用按块全量采集（每个块承载不同的 tool_use）
+      const reqKey = (msg.id || o.requestId) ? `${msg.id || ''}:${o.requestId || ''}` : '';
+      const cArr = Array.isArray(msg.content) ? msg.content : [];
+      let tInBlock = 0;
+      for (const blk of cArr) {
+        if (blk && blk.type === 'tool_use') {
+          tInBlock++;
+          toolCalls++;
+          const tn = String(blk.name || '').toLowerCase();
+          const rawArgs = JSON.stringify(blk.input || '');
+          if (tn.includes('edit') || tn.includes('write')) {
+            fileEdits++;
+            hasEdited = true;
+            hasProduced = true;
+          } else if (tn.includes('bash')) {
+            cmdTotal++;
+            hasProduced = true;
+            pendingCmdMeta = {
+              afterEdit: hasEdited,
+              isVer: VERIFY_CMD_RE.test(rawArgs),
+              isShip: SHIP_CMD_RE.test(rawArgs),
+            };
+          } else if (tn.includes('read') && hasProduced && MEDIA_EXT_RE.test(rawArgs)) {
+            inspectedOutputMedia = true;
+          } else if (tn.includes('task') || tn.includes('agent')) {
+            usedSubagentVerify = true;
+          } else if (tn.includes('todo')) {
+            const sts = [...rawArgs.matchAll(/"status"\s*:\s*"([^"]+)"/g)].map((x) => x[1]);
+            if (sts.length) {
+              allStepsDone = sts.every((x) => x === 'completed' || x === 'done');
+              hasUnfinishedSteps = sts.some((x) => x === 'in_progress' || x === 'pending');
             }
           }
         }
-        if (tInTurn === 1) singleToolTurns++;
+      }
+      if (reqKey) {
+        toolsCountByReqKey.set(reqKey, (toolsCountByReqKey.get(reqKey) || 0) + tInBlock);
+      }
 
-        if (prevTs !== null && ts !== null && ts >= prevTs && ts - prevTs <= 180) {
-          const dt = ts - prevTs;
-          llmSec += dt;
-          if (turns.length < 100) {
-            const { tier, mult } = resolveModelPricing(modelName, 'claude-code');
-            turns.push({
-              turn_idx: plannerTurns,
-              platform: 'claude-code',
-              model_tier: tier,
-              ctx_k: Number(((inp + cac) / 1000).toFixed(2)),
-              out_k: Number((out / 1000).toFixed(3)),
-              llm_sec: Number(dt.toFixed(2)),
-              n_tools: tInTurn,
-              step_cost_u: Number((mult * (inp + 0.2 * cac + 5.0 * out) / 1e6).toFixed(5)),
-            });
+      // Token 与推理轮次仅在该 API 请求的最后一个分块上计入 1 次（ccusage 核心去重准则）
+      const isFinalBlockForReq = !reqKey || lastIdxByReqKey.get(reqKey) === i;
+      if (isFinalBlockForReq) {
+        const normU = extractNormalizedUsage(msg.usage || o.usage);
+        let inp = normU ? normU.inputTotal : 0;
+        let cac = normU ? normU.cacheRead : 0;
+        let out = normU ? normU.output : 0;
+        const cWrite = normU ? normU.cacheWrite : 0;
+        const rawContentStr = JSON.stringify(msg.content || '');
+        if (inp + cac + out === 0 && rawContentStr.length > 10) {
+          out = estimateTokensFromText(rawContentStr);
+          inp = Math.max(1200, out * 2);
+        }
+        if (inp + cac + out > 0) {
+          plannerTurns++;
+          if (ts !== null) plannerTimestamps.push(ts);
+          inSum += inp; caSum += cac; ouSum += out;
+          ctxArr.push(inp + cac);
+          const { tier, mult: clStepMult } = resolveModelPricing(modelName, 'claude-code');
+          addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'claude-code', inp, cac, out, clStepMult, cWrite);
+
+          const totalToolsInTurn = reqKey ? (toolsCountByReqKey.get(reqKey) || 0) : tInBlock;
+          if (totalToolsInTurn === 1) singleToolTurns++;
+
+          if (prevTs !== null && ts !== null && ts >= prevTs && ts - prevTs <= 180) {
+            const dt = ts - prevTs;
+            llmSec += dt;
+            if (turns.length < 100) {
+              const stepRawCost = normU ? normU.rawCostM : ((inp + 0.2 * cac + 5.0 * out) / 1e6);
+              turns.push({
+                turn_idx: plannerTurns,
+                platform: 'claude-code',
+                model_tier: tier,
+                ctx_k: Number(((inp + cac) / 1000).toFixed(2)),
+                out_k: Number((out / 1000).toFixed(3)),
+                llm_sec: Number(dt.toFixed(2)),
+                n_tools: totalToolsInTurn,
+                step_cost_u: Number((clStepMult * stepRawCost).toFixed(5)),
+              });
+            }
           }
         }
       }
@@ -2114,6 +2278,199 @@ function parseCustomDropinFile(filePath) {
   return items;
 }
 
+/** 6. 解析 WorkBuddy 会话 JSONL（按 providerData.messageId 去重，自动剥离已含 cached_tokens） */
+function parseWorkBuddyFile(filePath) {
+  const lines = readFileSync(filePath, 'utf8').split('\n').filter(Boolean);
+  if (!lines.length) return null;
+
+  let sessionId = basename(filePath, '.jsonl');
+  let cwd = '', title = '', modelName = 'workbuddy-model';
+  let userTurns = 0, negTurns = 0, plannerTurns = 0, toolCalls = 0, fileEdits = 0, cmdTotal = 0, cmdFailed = 0;
+  let inSum = 0, caSum = 0, ouSum = 0, llmSec = 0;
+  let startTs = null, endTs = null, prevTs = null, lastNegTs = 0, lastUserTs = 0;
+  const ctxArr = [];
+  const userTexts = [];
+  const plannerTimestamps = [];
+  const dailyMap = new Map();
+  const seenMsgIds = new Set();
+
+  for (const line of lines) {
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    const ts = parseIsoSec(o.timestamp);
+    if (ts !== null) {
+      if (startTs === null || ts < startTs) startTs = ts;
+      if (endTs === null || ts > endTs) endTs = ts;
+    }
+    if (o.sessionId) sessionId = String(o.sessionId);
+    if (o.cwd && !cwd) cwd = String(o.cwd);
+
+    if (o.role === 'user') {
+      userTurns++;
+      if (ts !== null && ts > lastUserTs) lastUserTs = ts;
+      const rawStr = JSON.stringify(o.content || o.message || '');
+      const mTxt = /"text"\s*:\s*"([^"]{2,220})"/.exec(rawStr);
+      const cleanU = mTxt ? mTxt[1].replace(/\\n/g, ' ') : rawStr.slice(0, 160);
+      if (!title && cleanU && !cleanU.startsWith('<')) title = cleanU.slice(0, 120);
+      userTexts.push(cleanU);
+      if (userTurns > 1 && (ABORT_WORSE_RE.test(cleanU) || STRONG_UNMET_RE.test(cleanU) || MID_REFINE_RE.test(cleanU))) {
+        negTurns++;
+        if (ts !== null) lastNegTs = Math.max(lastNegTs, ts);
+      }
+    } else if (o.role === 'assistant') {
+      const m = o.providerData?.model || o.model || '';
+      if (m) modelName = m.includes('/') ? m : `workbuddy/${m}`;
+      const rawContent = JSON.stringify(o.content || '');
+      if (rawContent.includes('tool_call') || rawContent.includes('tool_use')) toolCalls++;
+      if (/write|edit|patch/i.test(rawContent)) fileEdits++;
+
+      const dedupId = o.providerData?.messageId || o.id || '';
+      if (dedupId && seenMsgIds.has(dedupId)) continue;
+      const normU = extractNormalizedUsage(o.usage || o.providerData?.usage);
+      if (normU) {
+        if (dedupId) seenMsgIds.add(dedupId);
+        plannerTurns++;
+        if (ts !== null) plannerTimestamps.push(ts);
+        inSum += normU.inputTotal;
+        caSum += normU.cacheRead;
+        ouSum += normU.output;
+        ctxArr.push(normU.inputTotal + normU.cacheRead);
+        const { mult } = resolveModelPricing(modelName, 'workbuddy');
+        addDailyBucket(dailyMap, ts || endTs || startTs, modelName, 'workbuddy', normU.inputTotal, normU.cacheRead, normU.output, mult, normU.cacheWrite);
+        if (prevTs !== null && ts !== null && ts >= prevTs && ts - prevTs <= 180) llmSec += (ts - prevTs);
+      }
+    }
+    if (ts !== null) prevTs = ts;
+  }
+
+  if (plannerTurns === 0) return null;
+  const turnsAfterNeg = lastNegTs > 0 ? plannerTimestamps.filter((t) => t > lastNegTs).length : plannerTurns;
+  const turnsAfterLastUser = lastUserTs > 0 ? plannerTimestamps.filter((t) => t > lastUserTs).length : plannerTurns;
+  const role = plannerTurns <= 4 && fileEdits === 0 ? 'probe' : 'execution';
+  const qEval = evaluateTaskCompletionQuality({
+    userTexts, plannerTurnsAfterLastNeg: turnsAfterNeg, plannerTurnsAfterLastUser: turnsAfterLastUser,
+    fileEdits, outputTokens: ouSum, cmdTotal, cmdFailed, plannerTurns, lastCmdSucceeded: true, endedAtSec: endTs || 0,
+  });
+
+  const curCtxK = ctxArr.length ? ctxArr[ctxArr.length - 1] / 1000 : 0;
+  const meanCtxK = ctxArr.length ? ctxArr.reduce((a, b) => a + b, 0) / ctxArr.length / 1000 : 0;
+  const maxCtxK = ctxArr.length ? Math.max(...ctxArr) / 1000 : 0;
+
+  const rec = finalizeCommonMetrics({
+    session_uid: `wb:${sessionId}`,
+    platform: 'workbuddy',
+    raw_id: sessionId,
+    parent_uid: '',
+    is_subagent: 0,
+    session_role: role,
+    project_key: normalizeProjectKey(cwd, []),
+    linked_uids: '[]',
+    primary_model: modelName,
+    started_at: startTs || 0,
+    ended_at: endTs || 0,
+    cwd,
+    title: title || `[WorkBuddy] ${sessionId.slice(0, 12)}`,
+    user_turns: Math.max(1, userTurns),
+    neg_feedback_turns: negTurns,
+    planner_turns: plannerTurns,
+    tool_calls: toolCalls,
+    single_tool_turns: 0,
+    cmd_total: cmdTotal,
+    cmd_failed: cmdFailed,
+    file_edits: fileEdits,
+    image_reads: 0,
+    compactions: 0,
+    input_tokens: inSum,
+    cache_read_tokens: caSum,
+    output_tokens: ouSum,
+    current_ctx_k: Number(curCtxK.toFixed(2)),
+    mean_ctx_k: Number(meanCtxK.toFixed(2)),
+    max_ctx_k: Number(maxCtxK.toFixed(2)),
+    token_accuracy: 'exact',
+    llm_infer_sec: Number(Math.max(2, llmSec).toFixed(2)),
+    sync_tool_sec: 0,
+    bg_wait_sec: 0,
+    source_path: filePath,
+    sub_ref_ids: '[]',
+  }, qEval);
+  return { rec, turns: [], phaseSplit: null, dailyMap };
+}
+
+/** 7. 只读解析 OpenCode SQLite (opencode.db -> session_v2) */
+function parseOpenCodeDb(dbFilePath) {
+  if (!existsSync(dbFilePath)) return [];
+  let ocDb = null;
+  const items = [];
+  try {
+    ocDb = new DatabaseSync(dbFilePath, { open: true, readOnly: true });
+    const rows = ocDb.prepare(`
+      SELECT id, parent_id, directory, title, model,
+             tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+             time_created, time_updated
+      FROM session_v2
+    `).all();
+    for (const r of rows) {
+      const inTok = Number(r.tokens_input || 0) + Number(r.tokens_cache_write || 0);
+      const caTok = Number(r.tokens_cache_read || 0);
+      const ouTok = Number(r.tokens_output || 0) + Number(r.tokens_reasoning || 0);
+      if (inTok + caTok + ouTok <= 0) continue;
+      let mdl = 'opencode-model';
+      if (r.model) {
+        try {
+          const mo = JSON.parse(r.model);
+          mdl = mo.providerID ? `${mo.providerID}/${mo.id}` : (mo.id || String(r.model));
+        } catch { mdl = String(r.model); }
+      }
+      const stSec = parseIsoSec(r.time_created) || (Date.now() / 1000);
+      const edSec = parseIsoSec(r.time_updated) || stSec;
+      const totK = Number(((inTok + caTok) / 1000).toFixed(2));
+      const rec = finalizeCommonMetrics({
+        session_uid: `opencode:${r.id}`,
+        platform: 'opencode',
+        raw_id: String(r.id),
+        parent_uid: r.parent_id ? `opencode:${r.parent_id}` : '',
+        is_subagent: r.parent_id ? 1 : 0,
+        session_role: r.parent_id ? 'subagent' : 'probe',
+        project_key: normalizeProjectKey(r.directory || '', []),
+        linked_uids: '[]',
+        primary_model: mdl,
+        started_at: stSec,
+        ended_at: edSec,
+        cwd: r.directory || '',
+        title: String(r.title || `[OpenCode] ${String(r.id).slice(0, 10)}`),
+        user_turns: 1,
+        neg_feedback_turns: 0,
+        planner_turns: 1,
+        tool_calls: 0,
+        single_tool_turns: 0,
+        cmd_total: 0,
+        cmd_failed: 0,
+        file_edits: 0,
+        image_reads: 0,
+        compactions: 0,
+        input_tokens: inTok,
+        cache_read_tokens: caTok,
+        output_tokens: ouTok,
+        current_ctx_k: totK,
+        mean_ctx_k: totK,
+        max_ctx_k: totK,
+        token_accuracy: 'exact',
+        llm_infer_sec: Math.max(2, Math.min(300, edSec - stSec)),
+        sync_tool_sec: 0,
+        bg_wait_sec: 0,
+        source_path: dbFilePath,
+        sub_ref_ids: '[]',
+      }, 62.0);
+      const dm = new Map();
+      addDailyBucket(dm, edSec, mdl, 'opencode', inTok, caTok, ouTok, rec.model_mult, Number(r.tokens_cache_write || 0));
+      items.push({ rec, turns: [], phaseSplit: null, dailyMap: dm });
+    }
+  } catch {} finally {
+    try { if (ocDb) ocDb.close(); } catch {}
+  }
+  return items;
+}
+
 function walkFiles(rootDir, predicate, maxDepth = 6, depth = 0, out = []) {
   if (depth > maxDepth || !existsSync(rootDir)) return out;
   let entries;
@@ -2128,6 +2485,41 @@ function walkFiles(rootDir, predicate, maxDepth = 6, depth = 0, out = []) {
     }
   }
   return out;
+}
+
+/**
+ * 发现全机所有 DSH 会话文件（全面兼容初版 v0 session.jsonl、v1、v2、v3、最新版 v4 .jsonl.zstd 及自定义 $DSH_HOME）
+ * 同一会话目录若并存新旧迁移代次文件，仅取最高代次，杜绝漏检初版同时杜绝重复计数！
+ */
+function discoverDshBestGenerationFiles() {
+  const roots = [...new Set([
+    process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : '',
+    join(HOME, '.dsh', 'sessions'),
+    join(HOME, '.deepseek', 'sessions'),
+    join(HOME, '.deepseek-harness', 'sessions'),
+  ].filter(Boolean))];
+
+  const SESSION_FILE_RE = /^session(?:\.v(\d+))?\.jsonl(\.zstd)?$/i;
+  const bestBySessKey = new Map();
+
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    const files = walkFiles(root, (_, nm) => SESSION_FILE_RE.test(nm), 5);
+    for (const fp of files) {
+      const nm = basename(fp);
+      const m = SESSION_FILE_RE.exec(nm);
+      if (!m) continue;
+      const gen = m[1] !== undefined ? Number(m[1]) : 0; // 初版 session.jsonl 为 generation 0
+      const zstdBonus = m[2] ? 0.5 : 0;
+      const rank = gen + zstdBonus;
+      const sessKey = basename(dirname(fp)).toLowerCase();
+      const prev = bestBySessKey.get(sessKey);
+      if (!prev || rank > prev.rank) {
+        bestBySessKey.set(sessKey, { path: fp, rank });
+      }
+    }
+  }
+  return [...bestBySessKey.values()].map((x) => x.path);
 }
 
 export function syncAllAgentSources(db, dataDir, forceFull = false) {
@@ -2148,17 +2540,32 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       if (existsSync(tp)) candidates.push({ platform: 'antigravity', path: tp, cid });
     }
   }
-  for (const fp of walkFiles(join(HOME, '.dsh', 'sessions'), (_, nm) => nm === 'session.v4.jsonl.zstd' || nm === 'session.v4.jsonl', 4)) {
+  for (const fp of discoverDshBestGenerationFiles()) {
     candidates.push({ platform: 'dsh', path: fp });
   }
-  for (const fp of walkFiles(join(HOME, '.claude', 'projects'), (_, nm) => nm.endsWith('.jsonl'), 4)) {
-    candidates.push({ platform: 'claude-code', path: fp });
+  const claudeRoots = [...new Set([
+    process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects') : '',
+    join(HOME, '.claude', 'projects'),
+    join(HOME, '.config', 'claude', 'projects'),
+  ].filter(Boolean))];
+  for (const cr of claudeRoots) {
+    for (const fp of walkFiles(cr, (_, nm) => nm.endsWith('.jsonl'), 5)) {
+      candidates.push({ platform: 'claude-code', path: fp });
+    }
   }
-  for (const fp of walkFiles(join(HOME, '.codex', 'sessions'), (_, nm) => nm.endsWith('.jsonl'), 5)) {
+  const codexBase = process.env.CODEX_HOME || join(HOME, '.codex');
+  for (const fp of walkFiles(join(codexBase, 'sessions'), (_, nm) => nm.endsWith('.jsonl'), 6)) {
     candidates.push({ platform: 'codex', path: fp });
   }
-  for (const fp of walkFiles(join(HOME, '.codex', 'archived_sessions'), (_, nm) => nm.endsWith('.jsonl'), 5)) {
+  for (const fp of walkFiles(join(codexBase, 'archived_sessions'), (_, nm) => nm.endsWith('.jsonl'), 6)) {
     candidates.push({ platform: 'codex', path: fp });
+  }
+  for (const fp of walkFiles(join(HOME, '.workbuddy', 'projects'), (_, nm) => nm.endsWith('.jsonl') && !nm.endsWith('.ndjson'), 4)) {
+    candidates.push({ platform: 'workbuddy', path: fp });
+  }
+  const openCodeDbPath = join(HOME, '.local', 'share', 'opencode', 'opencode.db');
+  if (existsSync(openCodeDbPath)) {
+    candidates.push({ platform: 'opencode', path: openCodeDbPath });
   }
   for (const fp of walkFiles(join(dataDir, 'dropin'), (_, nm) => nm.endsWith('.jsonl'), 2)) {
     candidates.push({ platform: 'custom', path: fp });
@@ -2303,6 +2710,11 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       } else if (item.platform === 'codex') {
         const res = parseCodexFile(item.path);
         if (res) parsedList.push(res);
+      } else if (item.platform === 'workbuddy') {
+        const res = parseWorkBuddyFile(item.path);
+        if (res) parsedList.push(res);
+      } else if (item.platform === 'opencode') {
+        parsedList = parseOpenCodeDb(item.path);
       } else if (item.platform === 'custom') {
         parsedList = parseCustomDropinFile(item.path);
       }

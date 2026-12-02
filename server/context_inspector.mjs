@@ -9,8 +9,7 @@
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
-import { classifyQualityTier, resolveModelPricing } from './collector.mjs';
+import { classifyQualityTier, extractNormalizedUsage, readMaybeZstdText, resolveModelPricing } from './collector.mjs';
 
 function parseIsoSec(val) {
   if (!val) return 0;
@@ -269,8 +268,7 @@ function parseAntigravityContext(sourcePath, mult) {
  * 解析 DSH session.v4.jsonl(.zstd) 上下文轨迹与对话流
  */
 function parseDshContext(sourcePath, mult) {
-  const buf = readFileSync(sourcePath);
-  const rawText = sourcePath.endsWith('.zstd') ? zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8');
+  const rawText = readMaybeZstdText(sourcePath);
 
   let extractedCwd = '';
   let turnIdx = 0;
@@ -357,18 +355,18 @@ function parseDshContext(sourcePath, mult) {
         replyTxt = msgObj.content;
       }
 
-      const u = d.usage || msgObj.usage || null;
-      const outTok = Number(u?.output_tokens || Math.ceil(Buffer.byteLength(JSON.stringify(msgObj), 'utf8') / 3.2));
+      const normU = extractNormalizedUsage(d.usage || msgObj.usage || o.usage);
+      const outTok = normU ? normU.output : Math.ceil(Buffer.byteLength(JSON.stringify(msgObj), 'utf8') / 3.2);
       let ctxTokens = runningCtxTokens;
-      if (u?.input_tokens) {
-        ctxTokens = Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || u.cached_tokens || 0);
+      if (normU) {
+        ctxTokens = normU.inputTotal + normU.cacheRead;
       } else {
         runningCtxTokens += outTok;
       }
       const ctxK = Number((ctxTokens / 1000.0).toFixed(2));
       const outK = Number((outTok / 1000.0).toFixed(2));
       const deltaK = turnIdx === 1 ? ctxK : Number((ctxK - prevCtxK).toFixed(2));
-      const stepCostU = Number((((mult || 0.65) * (0.2 * ctxTokens + 5.0 * outTok)) / 1e6).toFixed(4));
+      const stepCostU = Number(((mult || 0.65) * (normU ? normU.rawCostM : ((0.2 * ctxTokens + 5.0 * outTok) / 1e6))).toFixed(4));
 
       trajectory.push({
         turn: turnIdx,

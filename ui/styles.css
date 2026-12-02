@@ -461,6 +461,53 @@ select:focus, input:focus {
   margin-left: 6px;
 }
 
+.period-total-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.period-total-bar .pt-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.period-total-bar .pt-lbl {
+  color: var(--fg-sec);
+  font-weight: 500;
+}
+
+.period-total-bar .pt-big {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--fg);
+  letter-spacing: -0.02em;
+}
+
+.period-total-bar .pt-detail {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.minimal-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border-strong);
+  border-bottom: none;
+  font-weight: 600;
+  padding: 9px 10px;
+}
+
 .footnote-line {
   margin-top: 10px;
   padding-top: 8px;
