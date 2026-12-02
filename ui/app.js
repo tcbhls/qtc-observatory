@@ -5,6 +5,8 @@ let useHttpFallback = false;
 let currentData = null;
 let currentRegMode = 'phase';
 let currentModelPeriod = 'today';
+let currentHistoryDim = 'month';
+let currentSortMode = 'recent';
 let currentDataVersion = 0;
 let sseConnection = null;
 let appPollTimer = null;
@@ -159,8 +161,11 @@ function renderLivePulseStrip(data) {
 function renderTokenOverviewStrip(data) {
   const tp = data.token_periods || {};
   const td = tp.today || { total_tokens: 0, input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, active_sessions: 0, cost_u: 0 };
-  const wk = tp.this_week || { total_tokens: 0, input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, active_sessions: 0, turns: 0, cost_u: 0 };
+  const wk = tp.this_week || { total_tokens: 0, active_sessions: 0, turns: 0, cost_u: 0 };
+  const mo = tp.this_month || { total_tokens: 0, active_sessions: 0, turns: 0, cost_u: 0 };
+  const yr = tp.this_year || { total_tokens: 0, active_sessions: 0, turns: 0, cost_u: 0 };
   const k = data.kpis || {};
+  const allTok = tp.all_time?.total_tokens ?? ((k.total_tokens_M || 0) * 1e6);
   const days = tp.last_7_days || [];
 
   const maxDayTok = Math.max(1, ...days.map((d) => d.total_tokens || 0));
@@ -177,22 +182,30 @@ function renderTokenOverviewStrip(data) {
 
   document.getElementById('tokenOverviewStrip').innerHTML = `
     <div class="stat-card">
-      <div class="s-label">今日使用 Token (${escapeHtml(tp.today_key || '今日')})</div>
+      <div class="s-label">今日 Token (${escapeHtml(tp.today_key || '今日')})</div>
       <div class="s-val">${fmtTokens(td.total_tokens)}</div>
-      <div class="s-sub">输入 ${fmtTokens(td.input_tokens)} · 缓存 ${fmtTokens(td.cache_read_tokens)} · 输出 ${fmtTokens(td.output_tokens)} · ${td.active_sessions} 对话</div>
+      <div class="s-sub">输入 ${fmtTokens(td.input_tokens).replace(' ', '')} · 缓存 ${fmtTokens(td.cache_read_tokens).replace(' ', '')} · 输出 ${fmtTokens(td.output_tokens).replace(' ', '')}</div>
     </div>
     <div class="stat-card">
-      <div class="s-label">本周使用 Token (周一至今)</div>
+      <div class="s-label">本周 Token (周一至今)</div>
       <div class="s-val">${fmtTokens(wk.total_tokens)}</div>
-      <div class="s-sub">${wk.active_sessions} 对话 · ${wk.turns} 轮 · 折算 ${wk.cost_u} U</div>
+      <div class="s-sub">${wk.active_sessions} 对话 · ${wk.turns} 轮 · ${wk.cost_u} U</div>
     </div>
     <div class="stat-card">
-      <div class="s-label">历史累计总 Token (${k.total_sessions || 0} 会话)</div>
-      <div class="s-val">${fmtTokens((k.total_tokens_M || 0) * 1e6)}</div>
-      <div class="s-sub">累计 ${k.total_exec_hours || 0} 小时 · 总额 ${k.total_weighted_cost_u || 0} U</div>
+      <div class="s-label">本月 Token (${escapeHtml(tp.month_key || '本月')})</div>
+      <div class="s-val">${fmtTokens(mo.total_tokens)}</div>
+      <div class="s-sub">${mo.active_sessions} 对话 · ${mo.turns} 轮 · ${mo.cost_u} U</div>
     </div>
     <div class="stat-card">
-      <div class="s-label">近 7 日 Token 用量趋势</div>
+      <div class="s-label">本年 Token (${escapeHtml(tp.year_key || '本年')}全年)</div>
+      <div class="s-val">${fmtTokens(yr.total_tokens)}</div>
+      <div class="s-sub">${yr.active_sessions} 对话 · ${yr.turns} 轮 · ${yr.cost_u} U</div>
+    </div>
+    <div class="stat-card">
+      <div class="s-label" style="display:flex;justify-content:space-between;gap:4px">
+        <span>近 7 日趋势</span>
+        <span style="color:var(--fg-muted);font-weight:400;font-size:11px" title="永久保留账本（含已自动清理的删档对话）">历史 ${fmtTokens(allTok)}</span>
+      </div>
       <div class="mini-bars">${barsHtml}</div>
     </div>
   `;
@@ -200,11 +213,14 @@ function renderTokenOverviewStrip(data) {
 
 function renderOverviewTab(data) {
   const tp = data.token_periods || {};
-  document.getElementById('alertCountPill').textContent = String(data.kpis?.sesame_alert_count || 0);
+  const k = data.kpis || {};
+  document.getElementById('alertCountPill').textContent = String(k.sesame_alert_count || 0);
 
   let modelList = [];
   if (currentModelPeriod === 'today') modelList = tp.today?.by_model || [];
   else if (currentModelPeriod === 'week') modelList = tp.this_week?.by_model || [];
+  else if (currentModelPeriod === 'month') modelList = tp.this_month?.by_model || [];
+  else if (currentModelPeriod === 'year') modelList = tp.this_year?.by_model || [];
   else modelList = tp.all_time_models || [];
 
   const mBody = document.querySelector('#modelTokenTable tbody');
@@ -243,19 +259,70 @@ function renderOverviewTab(data) {
     </tr>
   `).join('');
 
-  document.querySelector('#platformTable tbody').innerHTML = (data.platform_summary || []).map((p) => {
-    const totM = (p.in_M || 0) + (p.cache_M || 0) + (p.out_M || 0);
-    return `
+  const pHead = document.getElementById('periodSummaryHead');
+  const pBody = document.querySelector('#periodSummaryTable tbody');
+  if (currentHistoryDim === 'month' || currentHistoryDim === 'year') {
+    const list = currentHistoryDim === 'month' ? (tp.monthly_history || []) : (tp.yearly_history || []);
+    const colLbl = currentHistoryDim === 'month' ? '月份' : '年份';
+    pHead.innerHTML = `
       <tr>
-        <td><strong>${escapeHtml(PLATFORM_LABELS[p.platform] || p.platform)}</strong></td>
-        <td class="num">${p.total_sessions} <span style="color:var(--fg-muted)">(${p.root_sessions}+${p.sub_sessions})</span></td>
-        <td class="num"><strong>${fmtTokens(totM * 1e6)}</strong></td>
-        <td class="num">${p.avg_q} 分</td>
-        <td class="num">${p.avg_burn_uh} U/h</td>
-        <td class="num">${p.exec_hours}h / ${p.weighted_cost_u}U</td>
+        <th>${colLbl}</th>
+        <th class="num">涉及会话</th>
+        <th class="num">轮数</th>
+        <th class="num">输入 + 缓存</th>
+        <th class="num">输出</th>
+        <th class="num">总 Token</th>
+        <th class="num">折算额度</th>
       </tr>
     `;
-  }).join('');
+    pBody.innerHTML = list.length
+      ? list.map((it) => `
+          <tr>
+            <td><strong>${escapeHtml(it.period_key)}</strong></td>
+            <td class="num">${it.active_sessions}</td>
+            <td class="num">${it.turns.toLocaleString()}</td>
+            <td class="num">${fmtTokens(it.input_tokens + it.cache_read_tokens)}</td>
+            <td class="num">${fmtTokens(it.output_tokens)}</td>
+            <td class="num"><strong>${fmtTokens(it.total_tokens)}</strong></td>
+            <td class="num">${it.cost_u} U</td>
+          </tr>
+        `).join('')
+      : `<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:18px">暂无历史记录</td></tr>`;
+  } else {
+    pHead.innerHTML = `
+      <tr>
+        <th>平台</th>
+        <th class="num">当前监测会话</th>
+        <th class="num">在列 Token</th>
+        <th class="num">质量均分</th>
+        <th class="num">平均功率</th>
+        <th class="num">时长 / 额度</th>
+      </tr>
+    `;
+    pBody.innerHTML = (data.platform_summary || []).map((p) => {
+      const totM = (p.in_M || 0) + (p.cache_M || 0) + (p.out_M || 0);
+      return `
+        <tr>
+          <td><strong>${escapeHtml(PLATFORM_LABELS[p.platform] || p.platform)}</strong></td>
+          <td class="num">${p.total_sessions} <span style="color:var(--fg-muted)">(${p.root_sessions}+${p.sub_sessions})</span></td>
+          <td class="num"><strong>${fmtTokens(totM * 1e6)}</strong></td>
+          <td class="num">${p.avg_q} 分</td>
+          <td class="num">${p.avg_burn_uh} U/h</td>
+          <td class="num">${p.exec_hours}h / ${p.weighted_cost_u}U</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  const allTime = tp.all_time || {};
+  const archCnt = Number(allTime.archived_deleted_sessions ?? k.archived_deleted_sessions ?? 0);
+  const footEl = document.getElementById('allTimeFootnote');
+  if (footEl) {
+    footEl.innerHTML = `
+      <span>历史累计总 Token（含已自动清理的删档会话）：<strong>${fmtTokens(allTime.total_tokens ?? (k.total_tokens_M || 0) * 1e6)}</strong> · 总额 ${allTime.cost_u ?? k.total_weighted_cost_u ?? 0} U</span>
+      <span>${archCnt > 0 ? `已满 3 天自动移出列表：${archCnt} 个旧删档会话` : '已删对话满 3 天自动移出监测列表'}</span>
+    `;
+  }
 }
 
 function tierTagClass(code) {
@@ -276,12 +343,50 @@ function evidenceTooltipText(qBreakdown) {
   return parts.join(' · ');
 }
 
+function updateSortHeadersUI() {
+  const baseLabels = {
+    recent: '对话名称',
+    turns: '轮数',
+    ctx: '上下文 (当前 / 峰值)',
+    tokens: '总 Token',
+    cost: '耗时 / 额度',
+    quality: '完成质量',
+  };
+  const activeColMap = {
+    recent: ['recent', ''],
+    turns_desc: ['turns', ' ↓'],
+    max_ctx_desc: ['ctx', ' (峰值↓)'],
+    cur_ctx_desc: ['ctx', ' (当前↓)'],
+    tokens_desc: ['tokens', ' ↓'],
+    cost_desc: ['cost', ' (额度↓)'],
+    burn_desc: ['cost', ' (功率↓)'],
+    q_desc: ['quality', ' ↓'],
+    q_asc: ['quality', ' ↑'],
+  };
+  const [activeCol, suffix] = activeColMap[currentSortMode] || ['recent', ''];
+  document.querySelectorAll('#projectsTable th.sortable').forEach((th) => {
+    const col = th.dataset.sortCol;
+    const isAct = col === activeCol && currentSortMode !== 'recent';
+    th.classList.toggle('sorted', isAct);
+    th.textContent = (baseLabels[col] || th.textContent) + (col === activeCol ? suffix : '');
+  });
+  const sel = document.getElementById('sortSelect');
+  if (sel && sel.value !== currentSortMode) sel.value = currentSortMode;
+}
+
 function renderSamplesTable(data) {
   const kw = (document.getElementById('searchBox')?.value || '').trim().toLowerCase();
   const roleVal = document.getElementById('roleFilter')?.value || 'all';
   const tierVal = document.getElementById('tierFilter')?.value || 'all';
 
-  const rows = (data.projects || []).filter((p) => {
+  const allProj = data.projects || [];
+  const delPendingCount = allProj.filter((p) => (p.deleted_at || 0) > 0).length;
+  const hintEl = document.getElementById('dialogCountHint');
+  if (hintEl) {
+    hintEl.textContent = `（共 ${allProj.length} 个主对话${delPendingCount > 0 ? ` · 含 ${delPendingCount} 个 3 天内已删待清理` : ''}）`;
+  }
+
+  const rows = allProj.filter((p) => {
     if (roleVal !== 'all' && p.session_role !== roleVal) return false;
     if (tierVal !== 'all') {
       if (tierVal === 'flawed') {
@@ -292,18 +397,36 @@ function renderSamplesTable(data) {
     return `${p.display_name} ${p.title} ${p.session_uid} ${p.platform} ${p.primary_model} ${p.cwd || ''}`.toLowerCase().includes(kw);
   });
 
+  rows.sort((a, b) => {
+    if (currentSortMode === 'max_ctx_desc') return (b.max_ctx_k || 0) - (a.max_ctx_k || 0);
+    if (currentSortMode === 'cur_ctx_desc') return ((b.current_ctx_k ?? b.max_ctx_k) || 0) - ((a.current_ctx_k ?? a.max_ctx_k) || 0);
+    if (currentSortMode === 'tokens_desc') return (b.total_tokens || 0) - (a.total_tokens || 0);
+    if (currentSortMode === 'cost_desc') return (b.C_units || 0) - (a.C_units || 0);
+    if (currentSortMode === 'burn_desc') return (b.burn_uh || 0) - (a.burn_uh || 0);
+    if (currentSortMode === 'turns_desc') return ((b.root_turns || 0) + (b.sub_turns || 0)) - ((a.root_turns || 0) + (a.sub_turns || 0));
+    if (currentSortMode === 'q_desc') return (b.Q_final || 0) - (a.Q_final || 0);
+    if (currentSortMode === 'q_asc') return (a.Q_final || 0) - (b.Q_final || 0);
+    return (b.ended_at || b.started_at || 0) - (a.ended_at || a.started_at || 0);
+  });
+
+  updateSortHeadersUI();
+
   const tbody = document.querySelector('#projectsTable tbody');
-  tbody.innerHTML = rows.slice(0, 180).map((p) => {
+  tbody.innerHTML = rows.slice(0, 240).map((p) => {
     const curK = Number(p.current_ctx_k ?? p.max_ctx_k ?? 0);
     const maxK = Number(p.max_ctx_k ?? 0);
     const ws = p.cwd || p.project_key || '';
     const evHover = evidenceTooltipText(p.q_breakdown);
+    const delBadge = (p.deleted_at || 0) > 0
+      ? `<span class="tag" style="margin-left:5px;opacity:0.82" title="原对话已删除，保留满 3 天后自动移出监测列表（历史 Token 永久计入统计）">已删 · ${Math.max(1, Math.ceil(p.retention_days_left || 1))}天后清理</span>`
+      : '';
     return `
       <tr>
         <td>
           <div>
             <span class="title-link" data-open-ctx="${escapeHtml(p.session_uid)}">${escapeHtml(p.display_name)}</span>
             <span class="id-tag" data-copy-id="${escapeHtml(fullRawId(p.session_uid))}" title="点击复制完整 ID">#${escapeHtml(shortUid(p.session_uid))}</span>
+            ${delBadge}
           </div>
           ${ws ? `<div class="sub-line">${escapeHtml(ws)}</div>` : ''}
         </td>
@@ -1037,6 +1160,40 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll('#historyDimSeg .seg-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#historyDimSeg .seg-item').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentHistoryDim = btn.dataset.hd;
+      if (currentData) renderOverviewTab(currentData);
+    });
+  });
+
+  document.getElementById('sortSelect')?.addEventListener('change', (e) => {
+    currentSortMode = e.target.value || 'recent';
+    if (currentData) renderSamplesTable(currentData);
+  });
+
+  document.querySelectorAll('#projectsTable th.sortable').forEach((th) => {
+    th.addEventListener('click', () => {
+      const col = th.dataset.sortCol;
+      if (col === 'ctx') {
+        currentSortMode = currentSortMode === 'max_ctx_desc' ? 'cur_ctx_desc' : 'max_ctx_desc';
+      } else if (col === 'tokens') {
+        currentSortMode = currentSortMode === 'tokens_desc' ? 'recent' : 'tokens_desc';
+      } else if (col === 'turns') {
+        currentSortMode = currentSortMode === 'turns_desc' ? 'recent' : 'turns_desc';
+      } else if (col === 'cost') {
+        currentSortMode = currentSortMode === 'cost_desc' ? 'burn_desc' : 'cost_desc';
+      } else if (col === 'quality') {
+        currentSortMode = currentSortMode === 'q_desc' ? 'q_asc' : 'q_desc';
+      } else {
+        currentSortMode = 'recent';
+      }
+      if (currentData) renderSamplesTable(currentData);
+    });
+  });
+
   document.querySelectorAll('#regSelector .seg-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('#regSelector .seg-item').forEach((b) => b.classList.remove('active'));
@@ -1107,7 +1264,7 @@ async function boot() {
   }
 
   try {
-    mcpApp = new App({ name: 'QTC Observatory', version: '1.6.0' }, {});
+    mcpApp = new App({ name: 'QTC Observatory', version: '1.7.0' }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent?.kpis) renderAll(result.structuredContent);
     };

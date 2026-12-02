@@ -14,7 +14,9 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 const HOME = homedir();
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
+export const DELETED_RETENTION_DAYS = 3;
+const DELETED_RETENTION_SEC = DELETED_RETENTION_DAYS * 86400;
 
 function toLocalDayKey(tsSec) {
   if (!tsSec || tsSec <= 0) return '';
@@ -671,7 +673,8 @@ export function openObservatoryDb(dataDir) {
       q_objective REAL DEFAULT 62,
       q_breakdown TEXT DEFAULT '{}',
       source_path TEXT DEFAULT '',
-      sub_ref_ids TEXT DEFAULT '[]'
+      sub_ref_ids TEXT DEFAULT '[]',
+      deleted_at REAL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS session_phases (
@@ -739,6 +742,7 @@ export function openObservatoryDb(dataDir) {
   if (!cols.has('display_name')) db.exec("ALTER TABLE sessions ADD COLUMN display_name TEXT DEFAULT ''");
   if (!cols.has('q_breakdown')) db.exec("ALTER TABLE sessions ADD COLUMN q_breakdown TEXT DEFAULT '{}'");
   if (!cols.has('current_ctx_k')) db.exec('ALTER TABLE sessions ADD COLUMN current_ctx_k REAL DEFAULT 0');
+  if (!cols.has('deleted_at')) db.exec('ALTER TABLE sessions ADD COLUMN deleted_at REAL DEFAULT 0');
 
   const pCols = new Set(db.prepare('PRAGMA table_info(session_phases)').all().map((c) => c.name));
   if (!pCols.has('b_q_breakdown')) db.exec("ALTER TABLE session_phases ADD COLUMN b_q_breakdown TEXT DEFAULT '{}'");
@@ -746,7 +750,7 @@ export function openObservatoryDb(dataDir) {
 
   const curVer = db.prepare('PRAGMA user_version').get()?.user_version || 0;
   if (curVer < SCHEMA_VERSION) {
-    db.exec('DROP TABLE IF EXISTS daily_token_usage;');
+    // 重要：daily_token_usage 作为永久历史 Token 账本，升级绝不可清空（否则已删对话文件的历史 Token 将无法从磁盘恢复）
     db.exec(`
       CREATE TABLE IF NOT EXISTS daily_token_usage (
         session_uid TEXT NOT NULL,
@@ -761,6 +765,30 @@ export function openObservatoryDb(dataDir) {
         PRIMARY KEY (session_uid, day_key, model_name)
       );
     `);
+    // 为迁移前就已从磁盘删除的历史对话初始化 deleted_at（按其最后结束时间推算，超过 3 天的历史废档将立即清理列表、保留 Token 账本）
+    const nowSecInit = Date.now() / 1000;
+    const preRows = db.prepare("SELECT session_uid, platform, primary_model, planner_turns, started_at, ended_at, input_tokens, cache_read_tokens, output_tokens, weighted_cost_units, source_path, deleted_at FROM sessions").all();
+    const markPreDel = db.prepare('UPDATE sessions SET deleted_at = ? WHERE session_uid = ?');
+    const initLedger = db.prepare(`
+      INSERT OR IGNORE INTO daily_token_usage (session_uid, day_key, model_name, platform, turns, input_tokens, cache_read_tokens, output_tokens, weighted_cost_u)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of preRows) {
+      if ((r.input_tokens + r.cache_read_tokens + r.output_tokens) > 0) {
+        const hasLed = db.prepare('SELECT 1 FROM daily_token_usage WHERE session_uid = ? LIMIT 1').get(r.session_uid);
+        if (!hasLed) {
+          const dk = toLocalDayKey(r.ended_at || r.started_at || nowSecInit) || toLocalDayKey(nowSecInit);
+          initLedger.run(
+            r.session_uid, dk, cleanModelName(r.primary_model, r.platform), r.platform,
+            Math.max(1, r.planner_turns || 1), Math.round(r.input_tokens || 0), Math.round(r.cache_read_tokens || 0),
+            Math.round(r.output_tokens || 0), Number((r.weighted_cost_units || 0).toFixed(5))
+          );
+        }
+      }
+      if (r.source_path && (!r.deleted_at || r.deleted_at <= 0) && !existsSync(r.source_path)) {
+        markPreDel.run(r.ended_at > 0 ? r.ended_at : nowSecInit, r.session_uid);
+      }
+    }
     db.exec('DELETE FROM file_watermarks; DELETE FROM session_phases;');
     try { db.exec('DELETE FROM model_evolution;'); } catch {}
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -2193,7 +2221,8 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       workload_score = excluded.workload_score,
       q_objective = excluded.q_objective,
       q_breakdown = excluded.q_breakdown,
-      sub_ref_ids = excluded.sub_ref_ids
+      sub_ref_ids = excluded.sub_ref_ids,
+      deleted_at = 0
   `);
 
   const upsertPhase = db.prepare(`
@@ -2382,6 +2411,69 @@ export function syncAllAgentSources(db, dataDir, forceFull = false) {
       });
       updLegacy.run(qEv.score, JSON.stringify(qEv), lr.session_uid);
       updated++;
+    }
+
+    // =========================================================================
+    // 永久 Token 账本兜底 + 已删对话 3 天（72 小时）保留期自动清理监测机制
+    // 1. 先把所有尚未写入 daily_token_usage 的历史/已删会话 Token 100% 补齐入账（确保删掉监测后历史总 Token 一分不少）
+    // 2. 检测源文件已被用户删除的对话，首次发现删除时记录 deleted_at = nowSec（给予 3 天回溯保留期）
+    // 3. 对删除已满 3 天（>= 72h）的会话，自动从监测列表（sessions/turn_samples/session_phases）中移除，但永久保留 daily_token_usage 账本！
+    // =========================================================================
+    const nowSec = Date.now() / 1000;
+    const unbookedRows = db.prepare(`
+      SELECT s.session_uid, s.platform, s.primary_model, s.planner_turns, s.started_at, s.ended_at,
+             s.input_tokens, s.cache_read_tokens, s.output_tokens, s.weighted_cost_units
+      FROM sessions s
+      WHERE (s.input_tokens + s.cache_read_tokens + s.output_tokens) > 0
+        AND NOT EXISTS (SELECT 1 FROM daily_token_usage d WHERE d.session_uid = s.session_uid)
+    `).all();
+    for (const ub of unbookedRows) {
+      const dk = toLocalDayKey(ub.ended_at || ub.started_at || nowSec) || toLocalDayKey(nowSec);
+      const mdl = cleanModelName(ub.primary_model, ub.platform);
+      upsertDaily.run(
+        ub.session_uid,
+        dk,
+        mdl,
+        ub.platform,
+        Math.max(1, ub.planner_turns || 1),
+        Math.round(ub.input_tokens || 0),
+        Math.round(ub.cache_read_tokens || 0),
+        Math.round(ub.output_tokens || 0),
+        Number((ub.weighted_cost_units || 0).toFixed(5))
+      );
+    }
+
+    const checkDelRows = db.prepare("SELECT session_uid, source_path, deleted_at FROM sessions WHERE source_path != ''").all();
+    const setDelStmt = db.prepare('UPDATE sessions SET deleted_at = ? WHERE session_uid = ?');
+    let prunedDeleted = 0;
+    for (const cr of checkDelRows) {
+      const alive = existsSync(cr.source_path);
+      if (!alive && (!cr.deleted_at || cr.deleted_at <= 0)) {
+        setDelStmt.run(nowSec, cr.session_uid);
+        updated++;
+      } else if (alive && cr.deleted_at > 0) {
+        setDelStmt.run(0, cr.session_uid);
+        updated++;
+      }
+    }
+
+    const expiredRows = db.prepare('SELECT session_uid, source_path FROM sessions WHERE deleted_at > 0 AND (? - deleted_at) >= ?')
+      .all(nowSec, DELETED_RETENTION_SEC);
+    if (expiredRows.length > 0) {
+      const delTurns = db.prepare('DELETE FROM turn_samples WHERE session_uid = ?');
+      const delPhase = db.prepare('DELETE FROM session_phases WHERE session_uid = ?');
+      const delHuman = db.prepare('DELETE FROM human_ratings WHERE session_uid = ?');
+      const delWm = db.prepare('DELETE FROM file_watermarks WHERE session_uid = ? OR source_path = ?');
+      const delSess = db.prepare('DELETE FROM sessions WHERE session_uid = ?');
+      for (const ex of expiredRows) {
+        delTurns.run(ex.session_uid);
+        delPhase.run(ex.session_uid);
+        delHuman.run(ex.session_uid);
+        delWm.run(ex.session_uid, ex.source_path || '');
+        delSess.run(ex.session_uid);
+        prunedDeleted++;
+      }
+      updated += prunedDeleted;
     }
 
     db.exec('COMMIT');

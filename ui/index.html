@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand">
         <h1>QTC 观测中心</h1>
-        <span class="ver">v1.6</span>
+        <span class="ver">v1.7</span>
         <span class="dot-live" id="liveDot" title="零干扰只读监听中"></span>
         <span class="live-hint" id="liveStatusText">实时监听中</span>
       </div>
@@ -60,7 +60,9 @@
             <div class="seg" id="modelPeriodSeg">
               <button class="seg-item active" data-mp="today">今日</button>
               <button class="seg-item" data-mp="week">本周</button>
-              <button class="seg-item" data-mp="all">累计全部</button>
+              <button class="seg-item" data-mp="month">本月</button>
+              <button class="seg-item" data-mp="year">本年</button>
+              <button class="seg-item" data-mp="all" title="含已清理对话的永久历史累计">历史总计</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -107,38 +109,48 @@
           </div>
 
           <div class="card">
-            <div class="card-head">
-              <h2>各平台汇总</h2>
-              <p>全平台累计会话、完成质量均分与小时耗用率。</p>
+            <div class="card-head split">
+              <div>
+                <h2>月度 / 年度与平台汇总</h2>
+                <p>按自然月、自然年或平台查看长期 Token 消耗（含已清理删档会话）。</p>
+              </div>
+              <div class="seg" id="historyDimSeg">
+                <button class="seg-item active" data-hd="month">按月统计</button>
+                <button class="seg-item" data-hd="year">按年统计</button>
+                <button class="seg-item" data-hd="platform">按平台</button>
+              </div>
             </div>
             <div class="table-wrap">
-              <table class="minimal-table" id="platformTable">
-                <thead>
-                  <tr>
-                    <th>平台</th>
-                    <th class="num">对话 (主+子)</th>
-                    <th class="num">总 Token</th>
-                    <th class="num">质量均分</th>
-                    <th class="num">平均功率</th>
-                    <th class="num">时长 / 额度</th>
-                  </tr>
-                </thead>
+              <table class="minimal-table" id="periodSummaryTable">
+                <thead id="periodSummaryHead"></thead>
                 <tbody></tbody>
               </table>
             </div>
+            <div id="allTimeFootnote" class="footnote-line"></div>
           </div>
         </div>
       </section>
 
-      <!-- 2. 对话列表（极简高对比度标题，点击即看对应对话监测） -->
+      <!-- 2. 对话列表（支持多维度排序 + 已删对话 3 天自动清理监测） -->
       <section id="tab-samples" class="panel">
         <div class="card">
           <div class="card-head split">
             <div>
-              <h2>全部对话列表</h2>
-              <p>点击任意对话标题打开简洁监测侧栏（查看上下文变化与对话内容）；悬停质量分可看评分依据。</p>
+              <h2>全部对话列表 <span id="dialogCountHint" class="sub-inline"></span></h2>
+              <p>点击对话标题打开简洁监测侧栏；已删除对话保留 3 天后自动移出列表（其已用 Token 永久计入统计）。</p>
             </div>
             <div class="filter-row">
+              <select id="sortSelect" aria-label="排序方式">
+                <option value="recent">排序：最新活跃</option>
+                <option value="max_ctx_desc">排序：峰值上下文 ↓</option>
+                <option value="cur_ctx_desc">排序：当前上下文 ↓</option>
+                <option value="tokens_desc">排序：总 Token 消耗 ↓</option>
+                <option value="cost_desc">排序：折算额度 (U) ↓</option>
+                <option value="burn_desc">排序：烧钱功率 (U/h) ↓</option>
+                <option value="turns_desc">排序：总轮数 ↓</option>
+                <option value="q_desc">排序：完成质量 高→低</option>
+                <option value="q_asc">排序：完成质量 低→高</option>
+              </select>
               <select id="tierFilter">
                 <option value="all">全部质量档位</option>
                 <option value="excellent">卓越闭环 (88+)</option>
@@ -161,13 +173,13 @@
             <table class="minimal-table" id="projectsTable">
               <thead>
                 <tr>
-                  <th style="min-width:260px">对话名称</th>
+                  <th style="min-width:250px" class="sortable" data-sort-col="recent">对话名称</th>
                   <th>平台 / 模型</th>
-                  <th class="num">轮数</th>
-                  <th class="num" style="min-width:130px">上下文 (当前 / 峰值)</th>
-                  <th class="num">总 Token</th>
-                  <th class="num">耗时 / 额度</th>
-                  <th class="num" style="min-width:145px">完成质量</th>
+                  <th class="num sortable" data-sort-col="turns">轮数</th>
+                  <th class="num sortable" style="min-width:135px" data-sort-col="ctx">上下文 (当前 / 峰值)</th>
+                  <th class="num sortable" data-sort-col="tokens">总 Token</th>
+                  <th class="num sortable" data-sort-col="cost">耗时 / 额度</th>
+                  <th class="num sortable" style="min-width:150px" data-sort-col="quality">完成质量</th>
                 </tr>
               </thead>
               <tbody></tbody>

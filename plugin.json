@@ -1,8 +1,8 @@
 {
   "name": "qtc-observatory",
   "displayName": "QTC Observatory（跨Agent实时任务监测与自修正研究台）",
-  "description": "极简风格零干扰跨 AI Agent 监测中心：实时追踪今日/本周/分模型 Token 用量、对话上下文变化及质量-时间-成本对比。",
-  "version": "1.6.0",
+  "description": "极简风格零干扰跨 AI Agent 监测中心：实时追踪今日/本周/本月/本年及各模型 Token 用量、对话上下文多维排序与已删对话自动清理。",
+  "version": "1.7.0",
   "license": "MIT",
   "repository": "https://github.com/tcbhls/qtc-observatory",
   "logo": "assets/logo.svg",

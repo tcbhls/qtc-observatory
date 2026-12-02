@@ -27,14 +27,20 @@ if (cmd === 'sync' || cmd === 'report') {
   const dash = computeObservatoryAnalytics(db, 'all');
 
   console.log('========================================================================');
-  console.log(' QTC 观测中心 v1.6.0 — 极简版今日/本周分模型 Token 统计与对话监测快照');
+  console.log(' QTC 观测中心 v1.7.0 — 日/周/月/年分模型 Token 监测与对话生命周期管理快照');
   console.log('========================================================================');
   const tp = dash.token_periods || {};
-  if (tp.today && tp.this_week) {
-    console.log(`[Token用量] 今日(${tp.today_key}): ${(tp.today.total_tokens / 1e6).toFixed(2)}M (${tp.today.turns}轮) | 本周: ${(tp.this_week.total_tokens / 1e6).toFixed(2)}M (${tp.this_week.turns}轮)`);
+  if (tp.today && tp.this_week && tp.this_month && tp.this_year) {
+    console.log(
+      `[Token用量] 今日(${tp.today_key}): ${(tp.today.total_tokens / 1e6).toFixed(2)}M | ` +
+      `本周: ${(tp.this_week.total_tokens / 1e6).toFixed(2)}M | ` +
+      `本月(${tp.month_key}): ${(tp.this_month.total_tokens / 1e6).toFixed(2)}M | ` +
+      `本年(${tp.year_key}): ${(tp.this_year.total_tokens / 1e6).toFixed(2)}M | ` +
+      `历史永久总计: ${((tp.all_time?.total_tokens || 0) / 1e6).toFixed(2)}M`
+    );
   }
-  console.log(`[增量采集] 扫描日志: ${syncRes.scanned_files} | 新增/改名/重评: ${syncRes.updated_sessions} | 耗时: ${syncRes.elapsed_ms}ms`);
-  console.log(`[总样本池] 总收录会话: ${dash.kpis.total_sessions} 个 (主对话: ${dash.kpis.root_projects}, 子代理: ${dash.kpis.subagent_sessions}) | 受控对照: ${dash.kpis.paired_experiment_count} 组`);
+  console.log(`[增量采集] 扫描日志: ${syncRes.scanned_files} | 同步/清理: ${syncRes.updated_sessions} | 耗时: ${syncRes.elapsed_ms}ms`);
+  console.log(`[监测样本] 在列监测会话: ${dash.kpis.total_sessions} 个 (主对话: ${dash.kpis.root_projects}, 子代理: ${dash.kpis.subagent_sessions}) | 满3天已清理删档: ${dash.kpis.archived_deleted_sessions || 0} 个 | 受控对照: ${dash.kpis.paired_experiment_count} 组`);
 
   const tierCounts = {};
   for (const p of dash.projects) {

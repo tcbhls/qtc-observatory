@@ -470,7 +470,7 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
 
   const nowSec = Date.now() / 1000;
   const liveActiveSessions = allRows
-    .filter((r) => r.ended_at > 0 && (nowSec - r.ended_at) <= 900)
+    .filter((r) => (!r.deleted_at || r.deleted_at <= 0) && r.ended_at > 0 && (nowSec - r.ended_at) <= 900)
     .slice(0, 8)
     .map((r) => ({
       session_uid: r.session_uid,
@@ -570,6 +570,8 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
       token_accuracy: r.token_accuracy,
       started_at: r.started_at,
       ended_at: r.ended_at,
+      deleted_at: r.deleted_at || 0,
+      retention_days_left: r.deleted_at > 0 ? Math.max(0.1, Number(((3 * 86400 - (nowSec - r.deleted_at)) / 86400).toFixed(1))) : 0,
       root_turns: r.planner_turns,
       sub_count: subs.length,
       sub_turns: subTurns,
@@ -970,22 +972,31 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
   const totTimeDenom = Math.max(1e-9, totalLlmMin + totalSyncMin + totalBgMin);
 
   // ==========================================================================
-  // 计算「今日 (当天)」与「本周 (周一至今)」及「近 7 日逐日」精确 Token 监测数据
+  // 计算「今日 / 本周 / 本月 / 本年 / 历史永久账本」及「逐日 / 逐月 / 逐年」精确 Token 监测数据
+  // 注意：daily_token_usage 为永久保留账本，即使过期已删对话从 sessions 清理出监测列表，其历史 Token 依然永久保留！
   // ==========================================================================
   function fmtDayKey(d) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
   const nowDate = new Date();
   const todayKey = fmtDayKey(nowDate);
+  const yearKey = String(nowDate.getFullYear());
+  const monthKey = `${yearKey}-${String(nowDate.getMonth() + 1).padStart(2, '0')}`;
+  const monthStartKey = `${monthKey}-01`;
+  const yearStartKey = `${yearKey}-01-01`;
+
   const dowFromMon = (nowDate.getDay() + 6) % 7; // 周一=0 .. 周日=6
   const monDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - dowFromMon);
   const weekStartKey = fmtDayKey(monDate);
   const sevenAgoDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 6);
   const sevenStartKey = fmtDayKey(sevenAgoDate);
-  const queryFloorKey = weekStartKey < sevenStartKey ? weekStartKey : sevenStartKey;
+  const queryFloorKey = [yearStartKey, weekStartKey, sevenStartKey].sort()[0];
 
   let recentDailyRows = [];
   let allModelAggRows = [];
+  let monthlyAggRows = [];
+  let yearlyAggRows = [];
+  let ledgerTotalsRow = { sessions: 0, turns: 0, in_tok: 0, ca_tok: 0, ou_tok: 0, cost_u: 0 };
   try {
     recentDailyRows = filterPlatform === 'all'
       ? db.prepare('SELECT * FROM daily_token_usage WHERE day_key >= ?').all(queryFloorKey)
@@ -1007,6 +1018,73 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
           WHERE platform = ?
           GROUP BY model_name, platform
         `).all(filterPlatform);
+
+    monthlyAggRows = filterPlatform === 'all'
+      ? db.prepare(`
+          SELECT SUBSTR(day_key, 1, 7) AS period_key, COUNT(DISTINCT session_uid) AS active_sessions,
+                 SUM(turns) AS turns, SUM(input_tokens) AS input_tokens,
+                 SUM(cache_read_tokens) AS cache_read_tokens, SUM(output_tokens) AS output_tokens,
+                 SUM(weighted_cost_u) AS cost_u
+          FROM daily_token_usage
+          GROUP BY SUBSTR(day_key, 1, 7)
+          ORDER BY period_key DESC
+          LIMIT 12
+        `).all()
+      : db.prepare(`
+          SELECT SUBSTR(day_key, 1, 7) AS period_key, COUNT(DISTINCT session_uid) AS active_sessions,
+                 SUM(turns) AS turns, SUM(input_tokens) AS input_tokens,
+                 SUM(cache_read_tokens) AS cache_read_tokens, SUM(output_tokens) AS output_tokens,
+                 SUM(weighted_cost_u) AS cost_u
+          FROM daily_token_usage
+          WHERE platform = ?
+          GROUP BY SUBSTR(day_key, 1, 7)
+          ORDER BY period_key DESC
+          LIMIT 12
+        `).all(filterPlatform);
+
+    yearlyAggRows = filterPlatform === 'all'
+      ? db.prepare(`
+          SELECT SUBSTR(day_key, 1, 4) AS period_key, COUNT(DISTINCT session_uid) AS active_sessions,
+                 SUM(turns) AS turns, SUM(input_tokens) AS input_tokens,
+                 SUM(cache_read_tokens) AS cache_read_tokens, SUM(output_tokens) AS output_tokens,
+                 SUM(weighted_cost_u) AS cost_u
+          FROM daily_token_usage
+          GROUP BY SUBSTR(day_key, 1, 4)
+          ORDER BY period_key DESC
+          LIMIT 8
+        `).all()
+      : db.prepare(`
+          SELECT SUBSTR(day_key, 1, 4) AS period_key, COUNT(DISTINCT session_uid) AS active_sessions,
+                 SUM(turns) AS turns, SUM(input_tokens) AS input_tokens,
+                 SUM(cache_read_tokens) AS cache_read_tokens, SUM(output_tokens) AS output_tokens,
+                 SUM(weighted_cost_u) AS cost_u
+          FROM daily_token_usage
+          WHERE platform = ?
+          GROUP BY SUBSTR(day_key, 1, 4)
+          ORDER BY period_key DESC
+          LIMIT 8
+        `).all(filterPlatform);
+
+    ledgerTotalsRow = (filterPlatform === 'all'
+      ? db.prepare(`
+          SELECT COUNT(DISTINCT session_uid) AS sessions,
+                 COALESCE(SUM(turns), 0) AS turns,
+                 COALESCE(SUM(input_tokens), 0) AS in_tok,
+                 COALESCE(SUM(cache_read_tokens), 0) AS ca_tok,
+                 COALESCE(SUM(output_tokens), 0) AS ou_tok,
+                 COALESCE(SUM(weighted_cost_u), 0) AS cost_u
+          FROM daily_token_usage
+        `).get()
+      : db.prepare(`
+          SELECT COUNT(DISTINCT session_uid) AS sessions,
+                 COALESCE(SUM(turns), 0) AS turns,
+                 COALESCE(SUM(input_tokens), 0) AS in_tok,
+                 COALESCE(SUM(cache_read_tokens), 0) AS ca_tok,
+                 COALESCE(SUM(output_tokens), 0) AS ou_tok,
+                 COALESCE(SUM(weighted_cost_u), 0) AS cost_u
+          FROM daily_token_usage
+          WHERE platform = ?
+        `).get(filterPlatform)) || ledgerTotalsRow;
   } catch {}
 
   function aggregateByModel(rowsSlice) {
@@ -1085,8 +1163,48 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
   }
 
   const todayStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === todayKey));
-  const weekStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= weekStartKey));
+  const weekStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= weekStartKey && r.day_key <= todayKey));
+  const monthStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= monthStartKey && r.day_key <= todayKey));
+  const yearStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= yearStartKey && r.day_key <= todayKey));
   const allTimeModels = aggregateByModel(allModelAggRows);
+
+  const ledgerTotalTokens = Number(ledgerTotalsRow.in_tok || 0) + Number(ledgerTotalsRow.ca_tok || 0) + Number(ledgerTotalsRow.ou_tok || 0);
+  const activeTotalTokens = Math.round((totalInM + totalCaM + totalOuM) * 1e6);
+  const grandAllTimeTokens = Math.max(ledgerTotalTokens, activeTotalTokens);
+  const grandAllTimeCostU = Number(Math.max(
+    Number(ledgerTotalsRow.cost_u || 0),
+    filteredSessions.reduce((a, s) => a + s.weighted_cost_units, 0)
+  ).toFixed(2));
+  const ledgerSessionsCount = Math.max(Number(ledgerTotalsRow.sessions || 0), filteredSessions.length);
+  const archivedDeletedSessions = Math.max(0, ledgerSessionsCount - filteredSessions.length);
+
+  const allTimeStats = {
+    total_sessions_ever: ledgerSessionsCount,
+    archived_deleted_sessions: archivedDeletedSessions,
+    turns: Math.max(Number(ledgerTotalsRow.turns || 0), filteredSessions.reduce((a, s) => a + s.planner_turns, 0)),
+    input_tokens: Number(ledgerTotalsRow.in_tok || 0),
+    cache_read_tokens: Number(ledgerTotalsRow.ca_tok || 0),
+    output_tokens: Number(ledgerTotalsRow.ou_tok || 0),
+    total_tokens: grandAllTimeTokens,
+    cost_u: grandAllTimeCostU,
+    by_model: allTimeModels,
+  };
+
+  const formatPeriodAgg = (arr) => arr.map((x) => {
+    const inT = Number(x.input_tokens || 0);
+    const caT = Number(x.cache_read_tokens || 0);
+    const ouT = Number(x.output_tokens || 0);
+    return {
+      period_key: x.period_key,
+      active_sessions: Number(x.active_sessions || 0),
+      turns: Number(x.turns || 0),
+      input_tokens: inT,
+      cache_read_tokens: caT,
+      output_tokens: ouT,
+      total_tokens: inT + caT + ouT,
+      cost_u: Number(Number(x.cost_u || 0).toFixed(2)),
+    };
+  });
 
   const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   const last7Days = [];
@@ -1109,19 +1227,28 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
     token_periods: {
       today_key: todayKey,
       week_start_key: weekStartKey,
+      month_key: monthKey,
+      year_key: yearKey,
+      deleted_retention_days: 3,
       today: todayStats,
       this_week: weekStats,
+      this_month: monthStats,
+      this_year: yearStats,
+      all_time: allTimeStats,
       all_time_models: allTimeModels,
       last_7_days: last7Days,
+      monthly_history: formatPeriodAgg(monthlyAggRows),
+      yearly_history: formatPeriodAgg(yearlyAggRows),
     },
     model_evolution: evolutionHistory,
     kpis: {
       total_sessions: filteredSessions.length,
       root_projects: rootProjects.length,
       subagent_sessions: filteredSessions.length - rootProjects.length,
-      total_turns: filteredSessions.reduce((a, s) => a + s.planner_turns, 0),
-      total_tokens_M: Number((totalInM + totalCaM + totalOuM).toFixed(2)),
-      total_weighted_cost_u: Number(filteredSessions.reduce((a, s) => a + s.weighted_cost_units, 0).toFixed(2)),
+      archived_deleted_sessions: archivedDeletedSessions,
+      total_turns: allTimeStats.turns,
+      total_tokens_M: Number((grandAllTimeTokens / 1e6).toFixed(2)),
+      total_weighted_cost_u: grandAllTimeCostU,
       total_exec_hours: Number((totTimeDenom / 60).toFixed(2)),
       paired_experiment_count: counterfactualPairs.length,
       sesame_alert_count: badPairs.length,
@@ -1207,7 +1334,7 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
     counterfactual_pairs: counterfactualPairs,
     sesame_alerts: badPairs,
     prescriptions,
-    projects: rootProjects.slice(0, 250),
+    projects: rootProjects.slice(0, 500),
   };
 }
 

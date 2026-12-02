@@ -211,12 +211,18 @@ select:focus, input:focus {
   font-size: 11.5px;
 }
 
-/* 常驻四格极简 Token 概览栏 */
+/* 常驻五格极简 Token 概览栏（今日 · 本周 · 本月 · 本年 · 近7日趋势） */
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
   margin-top: 14px;
+}
+
+@media (max-width: 1120px) {
+  .summary-grid {
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  }
 }
 
 .stat-card {
@@ -252,7 +258,7 @@ select:focus, input:focus {
 .mini-bars {
   display: flex;
   align-items: flex-end;
-  gap: 6px;
+  gap: 4px;
   height: 38px;
   margin-top: 4px;
 }
@@ -282,7 +288,7 @@ select:focus, input:focus {
 }
 
 .m-bar-col:hover .m-bar { opacity: 0.95; }
-.m-bar-lbl { font-size: 10px; color: var(--fg-muted); line-height: 1; }
+.m-bar-lbl { font-size: 9.5px; color: var(--fg-muted); line-height: 1; white-space: nowrap; }
 
 /* 极简下划线标签导航 */
 .tabs {
@@ -431,6 +437,40 @@ select:focus, input:focus {
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
+}
+
+.minimal-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s;
+}
+
+.minimal-table th.sortable:hover {
+  color: var(--fg);
+}
+
+.minimal-table th.sortable.sorted {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sub-inline {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-muted);
+  margin-left: 6px;
+}
+
+.footnote-line {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .minimal-table th.num,
