@@ -5,6 +5,8 @@ let useHttpFallback = false;
 let currentData = null;
 let currentRegMode = 'phase';
 let currentModelPeriod = 'today';
+let selectedCustomPeriodKey = '';
+let customPeriodDetailCache = null;
 let currentHistoryDim = 'month';
 let currentSortMode = 'recent';
 let currentDataVersion = 0;
@@ -112,6 +114,7 @@ async function callBackend(action, payload = {}) {
       simulate: 'qtc_simulate_policy',
       export: 'qtc_export_csv',
       context: 'qtc_get_session_context',
+      'period-detail': 'qtc_get_period_detail',
     };
     const res = await mcpApp.callServerTool({
       name: toolMap[action],
@@ -126,6 +129,10 @@ async function callBackend(action, payload = {}) {
   }
   if (action === 'context') {
     return await (await fetch(`/api/context?uid=${encodeURIComponent(payload.session_uid || '')}`)).json();
+  }
+  if (action === 'period-detail') {
+    const q = `?period=${encodeURIComponent(payload.period_key || '')}&platform=${encodeURIComponent(payload.platform || 'all')}`;
+    return await (await fetch(`/api/period-detail${q}`)).json();
   }
   const r = await fetch(`/api/${action}`, {
     method: 'POST',
@@ -162,6 +169,70 @@ function renderLivePulseStrip(data) {
   `;
 }
 
+async function selectPeriodForBreakdown(modeOrKey, scrollToCard = false) {
+  if (!modeOrKey || !currentData) return;
+  const tp = currentData.token_periods || {};
+
+  // 若用户不在「Token 与模型统计」标签页，点击顶部近7日柱条或概览卡时自动切回该标签页
+  const ovTab = document.querySelector('.tabs .tab[data-tab="overview"]');
+  if (ovTab && !ovTab.classList.contains('active')) {
+    document.querySelectorAll('.tabs .tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+    ovTab.classList.add('active');
+    document.getElementById('tab-overview')?.classList.add('active');
+  }
+
+  const presets = new Set(['today', 'week', 'month', 'year', 'all']);
+  const picker = document.getElementById('customDayPicker');
+
+  if (presets.has(modeOrKey) || modeOrKey === tp.today_key) {
+    const targetPreset = modeOrKey === tp.today_key ? 'today' : modeOrKey;
+    currentModelPeriod = targetPreset;
+    selectedCustomPeriodKey = '';
+    customPeriodDetailCache = null;
+    document.querySelectorAll('#modelPeriodSeg .seg-item').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mp === targetPreset);
+    });
+    if (picker) {
+      picker.classList.remove('active-date');
+      if (targetPreset === 'today' && tp.today_key) picker.value = tp.today_key;
+    }
+  } else {
+    currentModelPeriod = 'custom';
+    selectedCustomPeriodKey = modeOrKey;
+    document.querySelectorAll('#modelPeriodSeg .seg-item').forEach((b) => b.classList.remove('active'));
+    if (picker) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(modeOrKey)) {
+        picker.value = modeOrKey;
+        picker.classList.add('active-date');
+      } else {
+        picker.classList.remove('active-date');
+      }
+    }
+
+    // 优先命中近 14 日内存缓存（0ms 瞬切），超出 14 日或点击某月/某年时毫秒级拉取后端详情
+    const hit14 = (tp.last_14_days || []).find((d) => d.day_key === modeOrKey);
+    if (hit14) {
+      customPeriodDetailCache = {
+        period_key: hit14.day_key,
+        period_label: `${hit14.day_key} (${hit14.weekday})`,
+        ...hit14,
+      };
+    } else {
+      const plat = document.getElementById('platformFilter')?.value || 'all';
+      const detail = await callBackend('period-detail', { period_key: modeOrKey, platform: plat });
+      if (detail?.ok) customPeriodDetailCache = detail;
+    }
+  }
+
+  renderTokenOverviewStrip(currentData);
+  renderOverviewTab(currentData);
+
+  if (scrollToCard) {
+    document.getElementById('modelBreakdownCard')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
 function renderTokenOverviewStrip(data) {
   const tp = data.token_periods || {};
   const td = tp.today || { total_tokens: 0, input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, active_sessions: 0, cost_u: 0 };
@@ -172,12 +243,17 @@ function renderTokenOverviewStrip(data) {
   const allTok = tp.all_time?.total_tokens ?? ((k.total_tokens_M || 0) * 1e6);
   const days = tp.last_7_days || [];
 
+  const activeDayKey = currentModelPeriod === 'today'
+    ? tp.today_key
+    : (currentModelPeriod === 'custom' ? selectedCustomPeriodKey : '');
+
   const maxDayTok = Math.max(1, ...days.map((d) => d.total_tokens || 0));
   const barsHtml = days.map((d, idx) => {
-    const hPct = Math.max(5, Math.round(((d.total_tokens || 0) / maxDayTok) * 100));
+    const hPct = Math.max(6, Math.round(((d.total_tokens || 0) / maxDayTok) * 100));
     const isToday = idx === days.length - 1;
+    const isSelected = activeDayKey === d.day_key;
     return `
-      <div class="m-bar-col" title="${d.day_key} (${d.weekday}): ${fmtTokens(d.total_tokens)} · ${d.turns}轮 · ${d.cost_u}U">
+      <div class="m-bar-col ${isSelected ? 'selected' : ''}" data-pick-period="${escapeHtml(d.day_key)}" title="点击查看 ${d.day_key} (${d.weekday}) 各模型明细：${fmtTokens(d.total_tokens)} · ${d.turns}轮 · ${d.cost_u}U">
         <div class="m-bar ${isToday ? 'today' : ''}" style="height:${hPct}%"></div>
         <span class="m-bar-lbl">${escapeHtml(d.short_date)}</span>
       </div>
@@ -185,30 +261,30 @@ function renderTokenOverviewStrip(data) {
   }).join('');
 
   document.getElementById('tokenOverviewStrip').innerHTML = `
-    <div class="stat-card">
+    <div class="stat-card clickable-card ${currentModelPeriod === 'today' ? 'active-card' : ''}" data-pick-period="today" title="点击查看今日各模型与对话消耗详情">
       <div class="s-label">今日 Token (${escapeHtml(tp.today_key || '今日')})</div>
       <div class="s-val">${fmtTokens(td.total_tokens)}</div>
       <div class="s-sub">输入 ${fmtTokens(td.input_tokens).replace(' ', '')} · 缓存 ${fmtTokens(td.cache_read_tokens).replace(' ', '')} · 输出 ${fmtTokens(td.output_tokens).replace(' ', '')}</div>
     </div>
-    <div class="stat-card">
+    <div class="stat-card clickable-card ${currentModelPeriod === 'week' ? 'active-card' : ''}" data-pick-period="week" title="点击查看本周各模型与对话消耗详情">
       <div class="s-label">本周 Token (周一至今)</div>
       <div class="s-val">${fmtTokens(wk.total_tokens)}</div>
       <div class="s-sub">${wk.active_sessions} 对话 · ${wk.turns} 轮 · ${wk.cost_u} U</div>
     </div>
-    <div class="stat-card">
+    <div class="stat-card clickable-card ${currentModelPeriod === 'month' ? 'active-card' : ''}" data-pick-period="month" title="点击查看本月各模型与对话消耗详情">
       <div class="s-label">本月 Token (${escapeHtml(tp.month_key || '本月')})</div>
       <div class="s-val">${fmtTokens(mo.total_tokens)}</div>
       <div class="s-sub">${mo.active_sessions} 对话 · ${mo.turns} 轮 · ${mo.cost_u} U</div>
     </div>
-    <div class="stat-card">
+    <div class="stat-card clickable-card ${currentModelPeriod === 'year' ? 'active-card' : ''}" data-pick-period="year" title="点击查看本年各模型与对话消耗详情">
       <div class="s-label">本年 Token (${escapeHtml(tp.year_key || '本年')}全年)</div>
       <div class="s-val">${fmtTokens(yr.total_tokens)}</div>
       <div class="s-sub">${yr.active_sessions} 对话 · ${yr.turns} 轮 · ${yr.cost_u} U</div>
     </div>
     <div class="stat-card">
       <div class="s-label" style="display:flex;justify-content:space-between;align-items:baseline;gap:4px">
-        <span>近 7 日趋势</span>
-        <span style="color:var(--fg);font-weight:600;font-size:12px" title="永久保留账本（含已自动清理的删档对话）">历史总计 ${fmtTokens(allTok)}</span>
+        <span>近 7 日 (可点选)</span>
+        <span class="clickable-card" data-pick-period="all" style="color:var(--fg);font-weight:600;font-size:12px;cursor:pointer" title="点击查看历史累计各模型明细">历史总计 ${fmtTokens(allTok)}</span>
       </div>
       <div class="mini-bars">${barsHtml}</div>
     </div>
@@ -220,27 +296,53 @@ function renderOverviewTab(data) {
   const k = data.kpis || {};
   document.getElementById('alertCountPill').textContent = String(k.sesame_alert_count || 0);
 
+  const picker = document.getElementById('customDayPicker');
+  if (picker && !picker.value && tp.today_key) picker.value = tp.today_key;
+
   let modelList = [];
+  let sessionList = [];
   let periodTitle = '今日';
   let periodSummaryObj = tp.today || {};
-  if (currentModelPeriod === 'today') {
+
+  if (currentModelPeriod === 'custom' && selectedCustomPeriodKey) {
+    const hit14 = (tp.last_14_days || []).find((d) => d.day_key === selectedCustomPeriodKey);
+    if (hit14) {
+      periodSummaryObj = hit14;
+      modelList = hit14.by_model || [];
+      sessionList = hit14.by_session || [];
+      periodTitle = `${hit14.day_key} (${hit14.weekday})`;
+    } else if (customPeriodDetailCache && customPeriodDetailCache.period_key === selectedCustomPeriodKey) {
+      periodSummaryObj = customPeriodDetailCache;
+      modelList = customPeriodDetailCache.by_model || [];
+      sessionList = customPeriodDetailCache.by_session || [];
+      periodTitle = customPeriodDetailCache.period_label || selectedCustomPeriodKey;
+    } else {
+      periodTitle = selectedCustomPeriodKey;
+      periodSummaryObj = {};
+    }
+  } else if (currentModelPeriod === 'today') {
     modelList = tp.today?.by_model || [];
+    sessionList = tp.today?.by_session || [];
     periodTitle = `今日 (${tp.today_key || ''})`;
     periodSummaryObj = tp.today || {};
   } else if (currentModelPeriod === 'week') {
     modelList = tp.this_week?.by_model || [];
+    sessionList = tp.this_week?.by_session || [];
     periodTitle = '本周 (周一至今)';
     periodSummaryObj = tp.this_week || {};
   } else if (currentModelPeriod === 'month') {
     modelList = tp.this_month?.by_model || [];
+    sessionList = tp.this_month?.by_session || [];
     periodTitle = `本月 (${tp.month_key || ''})`;
     periodSummaryObj = tp.this_month || {};
   } else if (currentModelPeriod === 'year') {
     modelList = tp.this_year?.by_model || [];
+    sessionList = tp.this_year?.by_session || [];
     periodTitle = `本年 (${tp.year_key || ''}全年)`;
     periodSummaryObj = tp.this_year || {};
   } else {
     modelList = tp.all_time_models || [];
+    sessionList = [];
     periodTitle = '历史累计总计';
     periodSummaryObj = tp.all_time || {};
   }
@@ -252,13 +354,18 @@ function renderOverviewTab(data) {
   const sumTot = periodSummaryObj.total_tokens ?? (sumIn + sumCa + sumOu);
   const sumCost = Number((periodSummaryObj.cost_u ?? modelList.reduce((a, m) => a + (m.cost_u || 0), 0)).toFixed(2));
 
+  const resetBtnHtml = currentModelPeriod === 'custom'
+    ? `<button class="btn sm" data-pick-period="today" style="margin-left:6px">返回今日</button>`
+    : '';
+
   const ptBar = document.getElementById('modelPeriodTotalBar');
   if (ptBar) {
     ptBar.innerHTML = `
       <div class="pt-main">
         <span class="pt-lbl">${escapeHtml(periodTitle)}总消耗：</span>
         <span class="pt-big">${fmtTokens(sumTot)}</span>
-        <span class="pt-detail">（共 ${modelList.length} 个模型 · ${sumTurns.toLocaleString()} 轮）</span>
+        <span class="pt-detail">（${modelList.length} 个模型 · ${sumTurns.toLocaleString()} 轮）</span>
+        ${resetBtnHtml}
       </div>
       <div class="pt-detail">
         新增输入 <strong>${fmtTokens(sumIn)}</strong> · 缓存重读 <strong>${fmtTokens(sumCa)}</strong> · 模型输出 <strong>${fmtTokens(sumOu)}</strong> · 折算 <strong>${sumCost} U</strong>
@@ -269,14 +376,14 @@ function renderOverviewTab(data) {
   const mBody = document.querySelector('#modelTokenTable tbody');
   const mFoot = document.getElementById('modelTokenFoot');
   if (!modelList.length) {
-    mBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--fg-muted);padding:20px">该时间段暂无模型调用记录</td></tr>`;
+    mBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--fg-muted);padding:20px">该日期/时间段暂无模型调用记录</td></tr>`;
     if (mFoot) mFoot.innerHTML = '';
   } else {
     mBody.innerHTML = modelList.map((m) => `
       <tr>
-        <td><strong class="mono">${escapeHtml(m.model_name)}</strong></td>
+        <td title="${escapeHtml(m.model_name)}"><strong class="mono">${escapeHtml(m.model_name)}</strong></td>
         <td><span class="tag">${escapeHtml(PLATFORM_LABELS[m.platform] || m.platform)}</span></td>
-        <td class="num">${m.sessions} 对话 / ${m.turns.toLocaleString()} 轮</td>
+        <td class="num">${m.sessions}对话/${m.turns.toLocaleString()}轮</td>
         <td class="num">${fmtTokens(m.input_tokens)}</td>
         <td class="num">${fmtTokens(m.cache_read_tokens)}</td>
         <td class="num">${fmtTokens(m.output_tokens)}</td>
@@ -286,43 +393,101 @@ function renderOverviewTab(data) {
             <div class="thin-bar"><div class="thin-fill" style="width:${Math.max(2, m.share_pct)}%"></div></div>
           </div>
         </td>
-        <td class="num">${m.cost_u} U</td>
+        <td class="num"><strong>${m.cost_u} U</strong></td>
       </tr>
     `).join('');
     if (mFoot) {
       mFoot.innerHTML = `
         <tr>
-          <td>合计（${escapeHtml(periodTitle)}）</td>
+          <td>合计</td>
           <td><span class="tag">${modelList.length} 个模型</span></td>
           <td class="num">${sumTurns.toLocaleString()} 轮</td>
           <td class="num">${fmtTokens(sumIn)}</td>
           <td class="num">${fmtTokens(sumCa)}</td>
           <td class="num">${fmtTokens(sumOu)}</td>
           <td class="num"><strong>${fmtTokens(sumTot)}</strong> (100%)</td>
-          <td class="num">${sumCost} U</td>
+          <td class="num"><strong>${sumCost} U</strong></td>
         </tr>
       `;
     }
   }
 
-  const days = [...(tp.last_7_days || [])].reverse();
-  document.querySelector('#dailyTokenTable tbody').innerHTML = days.map((d) => `
-    <tr>
-      <td><strong>${escapeHtml(d.short_date)}</strong> <span style="color:var(--fg-muted)">${escapeHtml(d.weekday)}</span></td>
-      <td class="num">${d.active_sessions}</td>
-      <td class="num">${d.turns}</td>
-      <td class="num">${fmtTokens(d.input_tokens + d.cache_read_tokens)}</td>
-      <td class="num">${fmtTokens(d.output_tokens)}</td>
-      <td class="num"><strong>${fmtTokens(d.total_tokens)}</strong></td>
-      <td class="num">${d.cost_u} U</td>
-    </tr>
-  `).join('');
+  // 展示当期（尤其是点击过去某一天时）各具体对话消耗的 Token 与额度明细
+  const sessWrap = document.getElementById('periodSessionsWrap');
+  if (sessWrap) {
+    if (!sessionList.length) {
+      sessWrap.innerHTML = '';
+    } else {
+      const autoOpen = currentModelPeriod === 'custom' || currentModelPeriod === 'today';
+      sessWrap.innerHTML = `
+        <details ${autoOpen ? 'open' : ''}>
+          <summary>${escapeHtml(periodTitle)} 涉及的对话消耗明细（共 ${sessionList.length} 个主对话，点击标题可看上下文）</summary>
+          <div class="table-wrap" style="max-height:240px">
+            <table class="minimal-table">
+              <thead>
+                <tr>
+                  <th>对话名称</th>
+                  <th>平台 / 调用模型</th>
+                  <th class="num">当期轮数</th>
+                  <th class="num">当期总 Token</th>
+                  <th class="num">当期消耗额度</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${sessionList.map((s) => `
+                  <tr>
+                    <td>
+                      ${s.in_monitor
+                        ? `<span class="title-link" data-open-ctx="${escapeHtml(s.session_uid)}">${escapeHtml(s.display_name)}</span>`
+                        : `<span style="color:var(--fg-sec)">${escapeHtml(s.display_name)}</span>`}
+                      <span class="id-tag" data-copy-id="${escapeHtml(fullRawId(s.session_uid))}">#${escapeHtml(shortUid(s.session_uid))}</span>
+                    </td>
+                    <td>
+                      <span class="tag">${escapeHtml(PLATFORM_LABELS[s.platform] || s.platform)}</span>
+                      <span class="mono" style="color:var(--fg-muted);margin-left:4px">${escapeHtml((s.models_str || '').slice(0, 32))}</span>
+                    </td>
+                    <td class="num">${s.turns} 轮</td>
+                    <td class="num"><strong>${fmtTokens(s.total_tokens)}</strong> <span style="color:var(--fg-muted);font-size:11px">(${s.share_pct}%)</span></td>
+                    <td class="num"><strong>${s.cost_u} U</strong></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      `;
+    }
+  }
+
+  const activeDayHighlight = currentModelPeriod === 'today'
+    ? tp.today_key
+    : (currentModelPeriod === 'custom' ? selectedCustomPeriodKey : '');
+
+  const days14 = [...(tp.last_14_days || tp.last_7_days || [])].reverse();
+  document.querySelector('#dailyTokenTable tbody').innerHTML = days14.map((d) => {
+    const isSel = activeDayHighlight === d.day_key;
+    return `
+      <tr class="clickable-row ${isSel ? 'selected-row' : ''}" data-pick-period="${escapeHtml(d.day_key)}" data-scroll-card="1" title="点击查看 ${d.day_key} 各模型与对话消耗详情">
+        <td>
+          <strong>${escapeHtml(d.short_date === '今日' ? `${d.day_key.slice(5)} (今日)` : d.day_key.slice(5))}</strong>
+          <span style="color:var(--fg-muted)">${escapeHtml(d.weekday)}</span>
+          ${isSel ? `<span class="tag" style="margin-left:4px;color:var(--accent)">查看中</span>` : ''}
+        </td>
+        <td class="num">${d.active_sessions}</td>
+        <td class="num">${d.turns}</td>
+        <td class="num">${fmtTokens(d.input_tokens + d.cache_read_tokens)}</td>
+        <td class="num">${fmtTokens(d.output_tokens)}</td>
+        <td class="num"><strong>${fmtTokens(d.total_tokens)}</strong></td>
+        <td class="num"><strong>${d.cost_u} U</strong></td>
+      </tr>
+    `;
+  }).join('');
 
   const pHead = document.getElementById('periodSummaryHead');
   const pBody = document.querySelector('#periodSummaryTable tbody');
   if (currentHistoryDim === 'month' || currentHistoryDim === 'year') {
     const list = currentHistoryDim === 'month' ? (tp.monthly_history || []) : (tp.yearly_history || []);
-    const colLbl = currentHistoryDim === 'month' ? '月份' : '年份';
+    const colLbl = currentHistoryDim === 'month' ? '月份 (点击查看明细)' : '年份 (点击查看明细)';
     pHead.innerHTML = `
       <tr>
         <th>${colLbl}</th>
@@ -335,17 +500,22 @@ function renderOverviewTab(data) {
       </tr>
     `;
     pBody.innerHTML = list.length
-      ? list.map((it) => `
-          <tr>
-            <td><strong>${escapeHtml(it.period_key)}</strong></td>
-            <td class="num">${it.active_sessions}</td>
-            <td class="num">${it.turns.toLocaleString()}</td>
-            <td class="num">${fmtTokens(it.input_tokens + it.cache_read_tokens)}</td>
-            <td class="num">${fmtTokens(it.output_tokens)}</td>
-            <td class="num"><strong>${fmtTokens(it.total_tokens)}</strong></td>
-            <td class="num">${it.cost_u} U</td>
-          </tr>
-        `).join('')
+      ? list.map((it) => {
+          const isSel = (currentModelPeriod === 'month' && it.period_key === tp.month_key) ||
+                        (currentModelPeriod === 'year' && it.period_key === tp.year_key) ||
+                        (currentModelPeriod === 'custom' && selectedCustomPeriodKey === it.period_key);
+          return `
+            <tr class="clickable-row ${isSel ? 'selected-row' : ''}" data-pick-period="${escapeHtml(it.period_key)}" data-scroll-card="1" title="点击查看 ${it.period_key} 各模型与对话消耗详情">
+              <td><strong>${escapeHtml(it.period_key)}</strong> ${isSel ? `<span class="tag" style="margin-left:4px;color:var(--accent)">查看中</span>` : ''}</td>
+              <td class="num">${it.active_sessions}</td>
+              <td class="num">${it.turns.toLocaleString()}</td>
+              <td class="num">${fmtTokens(it.input_tokens + it.cache_read_tokens)}</td>
+              <td class="num">${fmtTokens(it.output_tokens)}</td>
+              <td class="num"><strong>${fmtTokens(it.total_tokens)}</strong></td>
+              <td class="num"><strong>${it.cost_u} U</strong></td>
+            </tr>
+          `;
+        }).join('')
       : `<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:18px">暂无历史记录</td></tr>`;
   } else {
     pHead.innerHTML = `
@@ -1175,8 +1345,15 @@ function bindEvents() {
     }
     const copyEl = ev.target.closest('[data-copy-id]');
     if (copyEl?.dataset.copyId) {
+      ev.stopPropagation();
       navigator.clipboard?.writeText(copyEl.dataset.copyId).catch(() => {});
       showStatus(`已复制: ${copyEl.dataset.copyId}`, 1800);
+      return;
+    }
+    const pickEl = ev.target.closest('[data-pick-period]');
+    if (pickEl?.dataset.pickPeriod) {
+      ev.stopPropagation();
+      selectPeriodForBreakdown(pickEl.dataset.pickPeriod, pickEl.dataset.scrollCard === '1');
     }
   });
 
@@ -1212,11 +1389,12 @@ function bindEvents() {
 
   document.querySelectorAll('#modelPeriodSeg .seg-item').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('#modelPeriodSeg .seg-item').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      currentModelPeriod = btn.dataset.mp;
-      if (currentData) renderOverviewTab(currentData);
+      selectPeriodForBreakdown(btn.dataset.mp, false);
     });
+  });
+
+  document.getElementById('customDayPicker')?.addEventListener('change', (e) => {
+    if (e.target.value) selectPeriodForBreakdown(e.target.value, false);
   });
 
   document.querySelectorAll('#historyDimSeg .seg-item').forEach((btn) => {
@@ -1266,7 +1444,12 @@ function bindEvents() {
   document.getElementById('btnExportChartSvg')?.addEventListener('click', () => exportCurrentChart('svg'));
 
   document.getElementById('platformFilter')?.addEventListener('change', async (e) => {
-    const d = await callBackend('dashboard', { platform: e.target.value });
+    const plat = e.target.value;
+    const d = await callBackend('dashboard', { platform: plat });
+    if (currentModelPeriod === 'custom' && selectedCustomPeriodKey) {
+      const detail = await callBackend('period-detail', { period_key: selectedCustomPeriodKey, platform: plat });
+      if (detail?.ok) customPeriodDetailCache = detail;
+    }
     renderAll(d);
   });
 
@@ -1323,7 +1506,7 @@ async function boot() {
   }
 
   try {
-    mcpApp = new App({ name: 'QTC Observatory', version: '1.8.0' }, {});
+    mcpApp = new App({ name: 'QTC Observatory', version: '1.9.0' }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent?.kpis) renderAll(result.structuredContent);
     };

@@ -988,9 +988,9 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
   const dowFromMon = (nowDate.getDay() + 6) % 7; // 周一=0 .. 周日=6
   const monDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - dowFromMon);
   const weekStartKey = fmtDayKey(monDate);
-  const sevenAgoDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 6);
-  const sevenStartKey = fmtDayKey(sevenAgoDate);
-  const queryFloorKey = [yearStartKey, weekStartKey, sevenStartKey].sort()[0];
+  const fourteenAgoDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 13);
+  const fourteenStartKey = fmtDayKey(fourteenAgoDate);
+  const queryFloorKey = [yearStartKey, weekStartKey, fourteenStartKey].sort()[0];
 
   let recentDailyRows = [];
   let allModelAggRows = [];
@@ -1135,7 +1135,65 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
     }));
   }
 
-  function summarizeDailySlice(rowsSlice) {
+  function aggregateBySession(rowsSlice) {
+    const map = new Map();
+    for (const r of rowsSlice) {
+      const uid = r.session_uid;
+      if (!uid) continue;
+      const sRow = byUid.get(uid);
+      // 若为子代理且主对话存在，归集到主对话名下并标注含子代理，或独立展示清晰归属
+      const rootUid = (sRow?.is_subagent && sRow?.parent_uid && byUid.has(sRow.parent_uid))
+        ? sRow.parent_uid
+        : uid;
+      const rootRow = byUid.get(rootUid) || sRow;
+      const prev = map.get(rootUid) || {
+        session_uid: rootUid,
+        display_name: rootRow
+          ? (rootRow.display_name || rootRow.title)
+          : `已清理历史删档会话 (#${String(rootUid.split(':')[1] || rootUid).slice(0, 8)})`,
+        platform: rootRow?.platform || r.platform,
+        in_monitor: Boolean(rootRow),
+        models: new Set(),
+        turns: 0,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        cost_u: 0,
+      };
+      if (r.model_name) prev.models.add(r.model_name);
+      const iT = Number(r.input_tokens || 0);
+      const cT = Number(r.cache_read_tokens || 0);
+      const oT = Number(r.output_tokens || 0);
+      prev.turns += Number(r.turns || 0);
+      prev.input_tokens += iT;
+      prev.cache_read_tokens += cT;
+      prev.output_tokens += oT;
+      prev.total_tokens += iT + cT + oT;
+      prev.cost_u += Number(r.weighted_cost_u || 0);
+      map.set(rootUid, prev);
+    }
+    const list = [...map.values()].map((x) => ({
+      session_uid: x.session_uid,
+      display_name: x.display_name,
+      platform: x.platform,
+      in_monitor: x.in_monitor,
+      models_str: [...x.models].slice(0, 3).join(', '),
+      turns: x.turns,
+      input_tokens: x.input_tokens,
+      cache_read_tokens: x.cache_read_tokens,
+      output_tokens: x.output_tokens,
+      total_tokens: x.total_tokens,
+      cost_u: Number(x.cost_u.toFixed(2)),
+    })).sort((a, b) => b.cost_u - a.cost_u || b.total_tokens - a.total_tokens);
+    const grandTok = Math.max(1, list.reduce((a, v) => a + v.total_tokens, 0));
+    return list.slice(0, 30).map((x) => ({
+      ...x,
+      share_pct: Number(((x.total_tokens / grandTok) * 100).toFixed(1)),
+    }));
+  }
+
+  function summarizeDailySlice(rowsSlice, includeSessions = true) {
     const sessSet = new Set();
     let turns = 0, inTok = 0, caTok = 0, ouTok = 0, costU = 0;
     const byPlat = {};
@@ -1159,13 +1217,14 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
       cost_u: Number(costU.toFixed(2)),
       by_platform: byPlat,
       by_model: aggregateByModel(rowsSlice),
+      by_session: includeSessions ? aggregateBySession(rowsSlice) : [],
     };
   }
 
-  const todayStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === todayKey));
-  const weekStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= weekStartKey && r.day_key <= todayKey));
-  const monthStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= monthStartKey && r.day_key <= todayKey));
-  const yearStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= yearStartKey && r.day_key <= todayKey));
+  const todayStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === todayKey), true);
+  const weekStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= weekStartKey && r.day_key <= todayKey), true);
+  const monthStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= monthStartKey && r.day_key <= todayKey), true);
+  const yearStats = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key >= yearStartKey && r.day_key <= todayKey), true);
   const allTimeModels = aggregateByModel(allModelAggRows);
 
   const ledgerTotalTokens = Number(ledgerTotalsRow.in_tok || 0) + Number(ledgerTotalsRow.ca_tok || 0) + Number(ledgerTotalsRow.ou_tok || 0);
@@ -1207,18 +1266,19 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
   });
 
   const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const last7Days = [];
-  for (let offset = 6; offset >= 0; offset--) {
+  const last14Days = [];
+  for (let offset = 13; offset >= 0; offset--) {
     const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - offset);
     const dk = fmtDayKey(d);
-    const sl = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === dk));
-    last7Days.push({
+    const sl = summarizeDailySlice(recentDailyRows.filter((r) => r.day_key === dk), true);
+    last14Days.push({
       day_key: dk,
       short_date: offset === 0 ? '今日' : `${d.getMonth() + 1}/${d.getDate()}`,
       weekday: WEEKDAY_CN[d.getDay()],
       ...sl,
     });
   }
+  const last7Days = last14Days.slice(-7);
 
   return {
     generated_at: new Date().toISOString(),
@@ -1237,6 +1297,7 @@ export function computeObservatoryAnalytics(db, filterPlatform = 'all') {
       all_time: allTimeStats,
       all_time_models: allTimeModels,
       last_7_days: last7Days,
+      last_14_days: last14Days,
       monthly_history: formatPeriodAgg(monthlyAggRows),
       yearly_history: formatPeriodAgg(yearlyAggRows),
     },
@@ -1440,4 +1501,143 @@ export function exportObservatoryCsv(db, dataDir) {
   const outPath = join(dataDir, 'qtc_multi_agent_dataset.csv');
   writeFileSync(outPath, '\uFEFF' + lines.join('\n'), 'utf8');
   return { csv_path: outPath, row_count: rows.length };
+}
+
+/**
+ * 按需查询任意历史「具体某一天 (YYYY-MM-DD) / 某个月 (YYYY-MM) / 某一年 (YYYY)」的分模型与分对话消耗详情
+ */
+export function queryPeriodTokenDetail(db, periodKey = '', filterPlatform = 'all') {
+  const pk = String(periodKey || '').trim();
+  if (!pk) return { ok: false, error: '未提供日期或周期参数' };
+
+  let rows = [];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(pk)) {
+    rows = filterPlatform === 'all'
+      ? db.prepare('SELECT * FROM daily_token_usage WHERE day_key = ?').all(pk)
+      : db.prepare('SELECT * FROM daily_token_usage WHERE day_key = ? AND platform = ?').all(pk, filterPlatform);
+  } else if (/^\d{4}-\d{2}$/.test(pk)) {
+    rows = filterPlatform === 'all'
+      ? db.prepare('SELECT * FROM daily_token_usage WHERE SUBSTR(day_key, 1, 7) = ?').all(pk)
+      : db.prepare('SELECT * FROM daily_token_usage WHERE SUBSTR(day_key, 1, 7) = ? AND platform = ?').all(pk, filterPlatform);
+  } else if (/^\d{4}$/.test(pk)) {
+    rows = filterPlatform === 'all'
+      ? db.prepare('SELECT * FROM daily_token_usage WHERE SUBSTR(day_key, 1, 4) = ?').all(pk)
+      : db.prepare('SELECT * FROM daily_token_usage WHERE SUBSTR(day_key, 1, 4) = ? AND platform = ?').all(pk, filterPlatform);
+  } else {
+    return { ok: false, error: `不支持的日期格式: ${pk}` };
+  }
+
+  const sessMetaRows = db.prepare('SELECT session_uid, display_name, title, platform, is_subagent, parent_uid FROM sessions').all();
+  const byUid = new Map(sessMetaRows.map((s) => [s.session_uid, s]));
+
+  // 1. 按模型归集
+  const mMap = new Map();
+  const sessTotalSet = new Set();
+  let sumTurns = 0, sumIn = 0, sumCa = 0, sumOu = 0, sumCost = 0;
+
+  for (const r of rows) {
+    sessTotalSet.add(r.session_uid);
+    const iT = Number(r.input_tokens || 0);
+    const cT = Number(r.cache_read_tokens || 0);
+    const oT = Number(r.output_tokens || 0);
+    const cU = Number(r.weighted_cost_u || 0);
+    sumTurns += Number(r.turns || 0);
+    sumIn += iT; sumCa += cT; sumOu += oT; sumCost += cU;
+
+    const mKey = `${r.platform}||${r.model_name}`;
+    const mp = mMap.get(mKey) || {
+      model_name: r.model_name, platform: r.platform, sessSet: new Set(),
+      turns: 0, input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, total_tokens: 0, cost_u: 0,
+    };
+    mp.sessSet.add(r.session_uid);
+    mp.turns += Number(r.turns || 0);
+    mp.input_tokens += iT; mp.cache_read_tokens += cT; mp.output_tokens += oT;
+    mp.total_tokens += iT + cT + oT; mp.cost_u += cU;
+    mMap.set(mKey, mp);
+  }
+
+  const grandTok = Math.max(1, sumIn + sumCa + sumOu);
+  const byModel = [...mMap.values()].map((x) => ({
+    model_name: x.model_name,
+    platform: x.platform,
+    sessions: x.sessSet.size,
+    turns: x.turns,
+    input_tokens: x.input_tokens,
+    cache_read_tokens: x.cache_read_tokens,
+    output_tokens: x.output_tokens,
+    total_tokens: x.total_tokens,
+    cost_u: Number(x.cost_u.toFixed(2)),
+    share_pct: Number(((x.total_tokens / grandTok) * 100).toFixed(1)),
+  })).sort((a, b) => b.total_tokens - a.total_tokens);
+
+  // 2. 按主对话归集
+  const sMap = new Map();
+  for (const r of rows) {
+    const uid = r.session_uid;
+    const sRow = byUid.get(uid);
+    const rootUid = (sRow?.is_subagent && sRow?.parent_uid && byUid.has(sRow.parent_uid))
+      ? sRow.parent_uid
+      : uid;
+    const rootRow = byUid.get(rootUid) || sRow;
+    const sp = sMap.get(rootUid) || {
+      session_uid: rootUid,
+      display_name: rootRow
+        ? (rootRow.display_name || rootRow.title)
+        : `已清理历史删档会话 (#${String(rootUid.split(':')[1] || rootUid).slice(0, 8)})`,
+      platform: rootRow?.platform || r.platform,
+      in_monitor: Boolean(rootRow),
+      models: new Set(),
+      turns: 0, input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, total_tokens: 0, cost_u: 0,
+    };
+    if (r.model_name) sp.models.add(r.model_name);
+    const iT = Number(r.input_tokens || 0);
+    const cT = Number(r.cache_read_tokens || 0);
+    const oT = Number(r.output_tokens || 0);
+    sp.turns += Number(r.turns || 0);
+    sp.input_tokens += iT; sp.cache_read_tokens += cT; sp.output_tokens += oT;
+    sp.total_tokens += iT + cT + oT; sp.cost_u += Number(r.weighted_cost_u || 0);
+    sMap.set(rootUid, sp);
+  }
+
+  const bySession = [...sMap.values()].map((x) => ({
+    session_uid: x.session_uid,
+    display_name: x.display_name,
+    platform: x.platform,
+    in_monitor: x.in_monitor,
+    models_str: [...x.models].slice(0, 3).join(', '),
+    turns: x.turns,
+    input_tokens: x.input_tokens,
+    cache_read_tokens: x.cache_read_tokens,
+    output_tokens: x.output_tokens,
+    total_tokens: x.total_tokens,
+    cost_u: Number(x.cost_u.toFixed(2)),
+    share_pct: Number(((x.total_tokens / grandTok) * 100).toFixed(1)),
+  })).sort((a, b) => b.cost_u - a.cost_u || b.total_tokens - a.total_tokens).slice(0, 40);
+
+  const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  let label = pk;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(pk)) {
+    const [yy, mm, dd] = pk.split('-').map(Number);
+    const dt = new Date(yy, mm - 1, dd);
+    label = `${pk} (${WEEKDAY_CN[dt.getDay()]})`;
+  } else if (/^\d{4}-\d{2}$/.test(pk)) {
+    label = `${pk.replace('-', '年')}月`;
+  } else if (/^\d{4}$/.test(pk)) {
+    label = `${pk}全年`;
+  }
+
+  return {
+    ok: true,
+    period_key: pk,
+    period_label: label,
+    active_sessions: sessTotalSet.size,
+    turns: sumTurns,
+    input_tokens: sumIn,
+    cache_read_tokens: sumCa,
+    output_tokens: sumOu,
+    total_tokens: sumIn + sumCa + sumOu,
+    cost_u: Number(sumCost.toFixed(2)),
+    by_model: byModel,
+    by_session: bySession,
+  };
 }

@@ -263,6 +263,21 @@ select:focus, input:focus {
   margin-top: 4px;
 }
 
+.stat-card.clickable-card {
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.stat-card.clickable-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.stat-card.clickable-card.active-card {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
 .m-bar-col {
   flex: 1;
   display: flex;
@@ -271,6 +286,13 @@ select:focus, input:focus {
   gap: 3px;
   height: 100%;
   justify-content: flex-end;
+  cursor: pointer;
+  padding: 2px 1px 0;
+  border-radius: 4px;
+}
+
+.m-bar-col:hover {
+  background: var(--bg-hover);
 }
 
 .m-bar {
@@ -279,12 +301,22 @@ select:focus, input:focus {
   border-radius: 2px;
   background: var(--fg-muted);
   opacity: 0.45;
-  transition: opacity 0.15s;
+  transition: opacity 0.15s, background 0.15s;
 }
 
 .m-bar.today {
+  background: var(--fg-sec);
+  opacity: 0.8;
+}
+
+.m-bar-col.selected .m-bar {
   background: var(--accent);
   opacity: 1;
+}
+
+.m-bar-col.selected .m-bar-lbl {
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .m-bar-col:hover .m-bar { opacity: 0.95; }
@@ -506,6 +538,68 @@ select:focus, input:focus {
   border-bottom: none;
   font-weight: 600;
   padding: 9px 10px;
+}
+
+#modelTokenTable th,
+#modelTokenTable td {
+  padding: 8px 6px;
+}
+
+#modelTokenTable td:first-child,
+#modelTokenTable th:first-child {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.date-inp {
+  height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.date-inp.active-date {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.clickable-row {
+  cursor: pointer;
+}
+
+.minimal-table tbody tr.clickable-row.selected-row td {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+html[data-theme="dark"] .minimal-table tbody tr.clickable-row.selected-row td {
+  background: rgba(96, 165, 250, 0.13);
+}
+
+.period-sessions-wrap {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.period-sessions-wrap summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-sec);
+  user-select: none;
+  padding: 2px 0 6px;
+}
+
+.period-sessions-wrap summary:hover {
+  color: var(--fg);
 }
 
 .footnote-line {

@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand">
         <h1>QTC 观测中心</h1>
-        <span class="ver">v1.8</span>
+        <span class="ver">v1.9</span>
         <span class="dot-live" id="liveDot" title="100% 零介入被动只读监听"></span>
         <span class="live-hint" id="liveStatusText">实时监听中</span>
       </div>
@@ -53,18 +53,21 @@
     <main class="main-area">
       <!-- 1. Token 与模型统计（默认首屏） -->
       <section id="tab-overview" class="panel active">
-        <div class="card">
+        <div class="card" id="modelBreakdownCard">
           <div class="card-head split">
             <div>
               <h2>各模型 Token 消耗分类</h2>
-              <p>100% 零介入只读 · 对标 ccusage 请求级去重 + DSH 初版(v0)~v4 驼峰精确校验。</p>
+              <p>点击上方「近 7 日柱条」、下方「逐日 / 按月明细」或选择任意日期，即可查看当日各模型与对话消耗详情。</p>
             </div>
-            <div class="seg" id="modelPeriodSeg">
-              <button class="seg-item active" data-mp="today">今日</button>
-              <button class="seg-item" data-mp="week">本周</button>
-              <button class="seg-item" data-mp="month">本月</button>
-              <button class="seg-item" data-mp="year">本年</button>
-              <button class="seg-item" data-mp="all" title="含已清理对话的永久历史累计">历史总计</button>
+            <div class="filter-row">
+              <div class="seg" id="modelPeriodSeg">
+                <button class="seg-item active" data-mp="today">今日</button>
+                <button class="seg-item" data-mp="week">本周</button>
+                <button class="seg-item" data-mp="month">本月</button>
+                <button class="seg-item" data-mp="year">本年</button>
+                <button class="seg-item" data-mp="all" title="含已清理对话的永久历史累计">历史总计</button>
+              </div>
+              <input type="date" id="customDayPicker" class="date-inp" title="选择任意历史日期查看当日模型与对话消耗" aria-label="选择日期" />
             </div>
           </div>
           <div id="modelPeriodTotalBar" class="period-total-bar"></div>
@@ -72,13 +75,13 @@
             <table class="minimal-table" id="modelTokenTable">
               <thead>
                 <tr>
-                  <th>模型名称</th>
+                  <th style="min-width:130px">模型名称</th>
                   <th>平台</th>
-                  <th class="num">活跃对话 / 轮数</th>
+                  <th class="num">对话/轮数</th>
                   <th class="num">新增输入</th>
                   <th class="num">缓存重读</th>
-                  <th class="num">模型输出</th>
-                  <th class="num" style="min-width:170px">总 Token &amp; 占比</th>
+                  <th class="num">输出</th>
+                  <th class="num" style="min-width:105px">总 Token &amp; 占比</th>
                   <th class="num">折算额度</th>
                 </tr>
               </thead>
@@ -86,13 +89,14 @@
               <tfoot id="modelTokenFoot"></tfoot>
             </table>
           </div>
+          <div id="periodSessionsWrap" class="period-sessions-wrap"></div>
         </div>
 
         <div class="two-col">
           <div class="card">
             <div class="card-head">
-              <h2>近 7 日逐日 Token 明细</h2>
-              <p>按本地自然日统计每日跨 Agent 用量变化。</p>
+              <h2>近 14 日逐日 Token 明细</h2>
+              <p>点击任意一行日期，上方立即展开该日每个模型与每个对话消耗的 Token 及额度。</p>
             </div>
             <div class="table-wrap">
               <table class="minimal-table" id="dailyTokenTable">

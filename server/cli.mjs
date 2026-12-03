@@ -27,7 +27,7 @@ if (cmd === 'sync' || cmd === 'report') {
   const dash = computeObservatoryAnalytics(db, 'all');
 
   console.log('========================================================================');
-  console.log(' QTC 观测中心 v1.8.0 — 零介入高精度 Token 遥测（ccusage去重 + DSH v0~v4 全代兼容）');
+  console.log(' QTC 观测中心 v1.9.0 — 零介入高精度遥测（支持点击任意历史日/月查看模型与对话详情）');
   console.log('========================================================================');
   const tp = dash.token_periods || {};
   if (tp.today && tp.this_week && tp.this_month && tp.this_year) {

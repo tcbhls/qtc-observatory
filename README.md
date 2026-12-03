@@ -1,8 +1,8 @@
-# QTC Observatory v1.8 — 零介入高精度跨 AI Agent Token 遥测与上下文监测中心
+# QTC Observatory v1.9 — 零介入高精度跨 AI Agent Token 遥测与上下文监测中心
 
 **QTC Observatory** 是一款遵循 **100% 物理级零介入原则（Zero-Interference Principle）** 的极简跨平台 AI Agent 实时遥测监测工具（支持 Google Antigravity、DeepSeek Harness **初版 v0 ~ v4 全代次**、Claude Code、OpenAI Codex、WorkBuddy 与 OpenCode）。
 
-v1.8 吸收并超越 GitHub 高星方案（`ryoppippi/ccusage`、`junhoyeo/tokscale`）的核心精确度设计：采用 **`message.id + requestId` 请求级分块去重**、**`totalTokens` 恒等式四桶缓存自适应剥离**、**DSH `v0`(`session.jsonl`)~`v4`(`.jsonl.zstd`) 全代次发现与驼峰 `usage` + `compaction/summary` 精确入账**（兼容 Node `<22.15` 环境），并在「各模型 Token 消耗分类」与顶栏提供清晰的**「今日 / 本周 / 本月 / 本年 / 历史总计」汇总大数字**与 3 天删档自动清理机制。
+v1.9 在 `ccusage` 同级请求去重与全代次 DSH 驼峰精确入账基础上，支持**直接点击顶部「近 7 日柱条」、下方「近 14 日逐日明细 / 按月统计」任意行或使用日期选择器**，即时展开**前几天任意一天每个模型的 Token 与额度明细，以及当日各具体对话的消耗排行**。
 
 ---
 

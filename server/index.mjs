@@ -26,6 +26,7 @@ import { openObservatoryDb, syncAllAgentSources } from './collector.mjs';
 import {
   computeObservatoryAnalytics,
   exportObservatoryCsv,
+  queryPeriodTokenDetail,
   simulateAgentPolicy,
 } from './analytics.mjs';
 import { inspectSessionContext } from './context_inspector.mjs';
@@ -255,6 +256,15 @@ export function startLocalWebMirror(port = WEB_PORT, keepAliveRef = false) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/period-detail') {
+      safeRealtimeSync('http-period', false);
+      const pk = url.searchParams.get('period') || '';
+      const plat = url.searchParams.get('platform') || 'all';
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(queryPeriodTokenDetail(db, pk, plat)));
+      return;
+    }
+
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
@@ -290,6 +300,10 @@ export function startLocalWebMirror(port = WEB_PORT, keepAliveRef = false) {
           safeRealtimeSync('http-context-post', false);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(inspectSessionContext(db, String(payload.session_uid || ''))));
+        } else if (req.method === 'POST' && url.pathname === '/api/period-detail') {
+          safeRealtimeSync('http-period-post', false);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(queryPeriodTokenDetail(db, String(payload.period_key || ''), String(payload.platform || 'all'))));
         } else if (req.method === 'POST' && url.pathname === '/api/ingest') {
           mkdirSync(join(DATA_DIR, 'dropin'), { recursive: true });
           const dropFile = join(DATA_DIR, 'dropin', 'http_ingest.jsonl');
@@ -330,7 +344,7 @@ if (IS_DAEMON) {
 
   const server = new McpServer({
     name: 'qtc-observatory',
-    version: '1.8.0',
+    version: '1.9.0',
   });
 
   registerAppResource(
@@ -381,7 +395,7 @@ if (IS_DAEMON) {
         content: [
           {
             type: 'text',
-            text: `已打开 QTC 观测中心 v1.8.0（100% 零介入被动采集 · 对标 ccusage 请求级去重 + DSH 初版v0~v4 全代驼峰校验，当前在列 ${payload.kpis.total_sessions} 个会话）。`,
+            text: `已打开 QTC 观测中心 v1.9.0（支持点击任意历史日期/月份查看各模型与对话消耗详情 · ccusage级去重 · DSH v0~v4 全代兼容，当前在列 ${payload.kpis.total_sessions} 个会话）。`,
           },
         ],
         structuredContent: payload,
@@ -524,6 +538,26 @@ if (IS_DAEMON) {
       return {
         content: [{ type: 'text', text: 'ctx' }],
         structuredContent: inspectSessionContext(db, session_uid),
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'qtc_get_period_detail',
+    {
+      title: '按需查询指定历史日期或月份的分模型与分对话消耗详情',
+      inputSchema: {
+        period_key: z.string(),
+        platform: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ period_key, platform }) => {
+      safeRealtimeSync('app-period', false);
+      return {
+        content: [{ type: 'text', text: 'period' }],
+        structuredContent: queryPeriodTokenDetail(db, period_key, platform || 'all'),
       };
     }
   );
