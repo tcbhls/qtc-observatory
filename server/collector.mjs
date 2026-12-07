@@ -808,6 +808,14 @@ export function openObservatoryDb(dataDir) {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS blind_ratings (
+      session_uid TEXT PRIMARY KEY,
+      blind_tier INTEGER NOT NULL,
+      blind_score REAL NOT NULL,
+      note TEXT DEFAULT '',
+      rated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS turn_samples (
       session_uid TEXT NOT NULL,
       turn_idx INTEGER NOT NULL,

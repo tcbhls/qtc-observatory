@@ -1,8 +1,8 @@
 {
   "name": "qtc-observatory",
   "displayName": "QTC Observatory（跨Agent实时任务监测与自修正研究台）",
-  "description": "100%零介入高精度跨AI Agent监测中心：支持点击任意历史日期/月份查看各模型与对话消耗详情、ccusage级请求去重与DSH全代兼容。",
-  "version": "1.9.0",
+  "description": "100%零介入跨AI Agent遥测与科研验证台：支持日/周/月/年及任意日期分模型额度点击透视、N*最优切窗口解析验证与100样本双盲消融校准。",
+  "version": "2.0.0",
   "license": "MIT",
   "repository": "https://github.com/tcbhls/qtc-observatory",
   "logo": "assets/logo.svg",

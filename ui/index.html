@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand">
         <h1>QTC 观测中心</h1>
-        <span class="ver">v1.9</span>
+        <span class="ver">v2.0</span>
         <span class="dot-live" id="liveDot" title="100% 零介入被动只读监听"></span>
         <span class="live-hint" id="liveStatusText">实时监听中</span>
       </div>
@@ -46,6 +46,7 @@
       <button class="tab" data-tab="samples">对话列表</button>
       <button class="tab" data-tab="sesame">方案对比 <span id="alertCountPill" class="count-tag">0</span></button>
       <button class="tab" data-tab="regression">趋势图表</button>
+      <button class="tab" data-tab="research">科研校准 <span id="blindCountPill" class="count-tag">0</span></button>
     </nav>
 
     <div id="statusBanner" class="toast hidden"></div>
@@ -308,6 +309,101 @@
             </label>
           </div>
           <div id="simResultBar" class="ab-result" style="margin-top:12px"></div>
+        </div>
+      </section>
+
+      <!-- 5. 顶会实证科研校准台（N* 最优停时解析印证 + 100 样本双盲真值打分 + 五维消融检验） -->
+      <section id="tab-research" class="panel">
+        <div class="card">
+          <div class="card-head split">
+            <div>
+              <h2>马尔可夫最优停时解析解 N* vs 在线 IRLS 经验回归交叉验证</h2>
+              <p>基于本机真实逐轮轨迹实测边际上下文膨胀率 δ̄L 与重开窗口开销 C_reset，推导闭合最优切分周期并与独立 IRLS 回归印证。</p>
+            </div>
+            <button id="btnExportBlindJson" class="btn">导出科研验证报告 JSON</button>
+          </div>
+          <div id="nStarProofCards" class="summary-grid" style="margin-top:4px;margin-bottom:14px"></div>
+          <div class="two-col">
+            <div>
+              <div class="mono-note" style="margin-bottom:6px">g(N) = c_base + C_reset / N + ½·(0.2·μ·δ̄L)·(N − 1)  ⇒  N* = √[ 2·C_reset / (0.2·μ·δ̄L) ]</div>
+              <div class="chart-wrap" style="padding:8px">
+                <svg id="nStarSvg" viewBox="0 0 520 220" preserveAspectRatio="xMidYMid meet"></svg>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="minimal-table" id="tierScheduleTable">
+                <thead>
+                  <tr>
+                    <th>模型倍率档位</th>
+                    <th class="num">δ̄L (k/轮)</th>
+                    <th class="num">C_reset</th>
+                    <th class="num">纯成本 N*</th>
+                    <th class="num">联合 QTC N*</th>
+                    <th class="num">子代理上界 p*</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head split">
+            <div>
+              <h2>100 样本分层双盲真值打分器 <span id="blindProgressText" class="sub-inline"></span></h2>
+              <p>双盲准则：打分前完全隐去系统客观评分 Q_task，凭真实交付记忆一键评级（支持键盘数字键 1 ~ 5 极速盲评）。</p>
+            </div>
+            <div class="filter-row">
+              <button id="btnBlindPrev" class="btn sm">上一条</button>
+              <button id="btnBlindNext" class="btn sm">跳过 / 下一条</button>
+            </div>
+          </div>
+          <div id="blindRaterStage" class="blind-stage"></div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>五维质量模型统计显著性与消融表 (Leave-One-Out Ablation)</h2>
+              <p>打满 ≥ 4 条双盲样本后自动计算 Spearman ρ、Pearson r、双尾 p-value 及各维度剔除后的相关性跌落 Δρ。</p>
+            </div>
+            <div class="table-wrap">
+              <table class="minimal-table" id="ablationTable">
+                <thead>
+                  <tr>
+                    <th>评估模型变体</th>
+                    <th class="num">Spearman ρ</th>
+                    <th class="num">Δρ</th>
+                    <th class="num">Pearson r</th>
+                    <th class="num">MAE</th>
+                    <th class="num">双尾 p-value</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>已盲评样本：人类真值 vs 系统客观分（打分后揭晓）</h2>
+              <p>仅展示已完成盲评的会话，点击行可重新修订真值。</p>
+            </div>
+            <div class="table-wrap">
+              <table class="minimal-table" id="blindRevealedTable">
+                <thead>
+                  <tr>
+                    <th>对话名称</th>
+                    <th class="num">双盲真值</th>
+                    <th class="num">系统 Q_task</th>
+                    <th class="num">偏差</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
     </main>

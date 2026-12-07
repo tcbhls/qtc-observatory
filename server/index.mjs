@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { openObservatoryDb, syncAllAgentSources } from './collector.mjs';
 import {
   computeObservatoryAnalytics,
+  exportBlindCalibrationJson,
   exportObservatoryCsv,
   queryPeriodTokenDetail,
   simulateAgentPolicy,
@@ -304,6 +305,30 @@ export function startLocalWebMirror(port = WEB_PORT, keepAliveRef = false) {
           safeRealtimeSync('http-period-post', false);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(queryPeriodTokenDetail(db, String(payload.period_key || ''), String(payload.platform || 'all'))));
+        } else if (req.method === 'POST' && url.pathname === '/api/blind-rate') {
+          db.prepare(`
+            INSERT INTO blind_ratings (session_uid, blind_tier, blind_score, note, rated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(session_uid) DO UPDATE SET
+              blind_tier = excluded.blind_tier, blind_score = excluded.blind_score,
+              note = excluded.note, rated_at = excluded.rated_at
+          `).run(
+            String(payload.session_uid),
+            Number(payload.blind_tier || 3),
+            Number(payload.blind_score ?? 72),
+            String(payload.note || ''),
+            Date.now()
+          );
+          cachedAllAnalytics = computeObservatoryAnalytics(db, 'all');
+          dataVersion++;
+          lastUpdatedAt = new Date().toISOString();
+          lastChangedSource = `blind-rate:${payload.session_uid}`;
+          broadcastSseUpdate({ updated_sessions: 1 });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(getDashboardPayload(payload.platform || 'all')));
+        } else if (req.method === 'POST' && url.pathname === '/api/export-blind') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(exportBlindCalibrationJson(db, DATA_DIR)));
         } else if (req.method === 'POST' && url.pathname === '/api/ingest') {
           mkdirSync(join(DATA_DIR, 'dropin'), { recursive: true });
           const dropFile = join(DATA_DIR, 'dropin', 'http_ingest.jsonl');
@@ -344,7 +369,7 @@ if (IS_DAEMON) {
 
   const server = new McpServer({
     name: 'qtc-observatory',
-    version: '1.9.0',
+    version: '2.0.0',
   });
 
   registerAppResource(
@@ -395,7 +420,7 @@ if (IS_DAEMON) {
         content: [
           {
             type: 'text',
-            text: `已打开 QTC 观测中心 v1.9.0（支持点击任意历史日期/月份查看各模型与对话消耗详情 · ccusage级去重 · DSH v0~v4 全代兼容，当前在列 ${payload.kpis.total_sessions} 个会话）。`,
+            text: `已打开 QTC 观测中心 v2.0.0（含 N* 最优停时解析验证、100 样本双盲打分器与五维消融统计台，当前在列 ${payload.kpis.total_sessions} 个会话）。`,
           },
         ],
         structuredContent: payload,
@@ -560,6 +585,54 @@ if (IS_DAEMON) {
         structuredContent: queryPeriodTokenDetail(db, period_key, platform || 'all'),
       };
     }
+  );
+
+  registerAppTool(
+    server,
+    'qtc_submit_blind_rating',
+    {
+      title: '提交单条双盲真值评分并重算 Spearman 相关性与五维消融表',
+      inputSchema: {
+        session_uid: z.string(),
+        blind_tier: z.number().min(1).max(5),
+        blind_score: z.number().min(0).max(100),
+        note: z.string().optional(),
+        platform: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ session_uid, blind_tier, blind_score, note, platform }) => {
+      db.prepare(`
+        INSERT INTO blind_ratings (session_uid, blind_tier, blind_score, note, rated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(session_uid) DO UPDATE SET
+          blind_tier = excluded.blind_tier, blind_score = excluded.blind_score,
+          note = excluded.note, rated_at = excluded.rated_at
+      `).run(session_uid, blind_tier, blind_score, note || '', Date.now());
+      cachedAllAnalytics = computeObservatoryAnalytics(db, 'all');
+      dataVersion++;
+      lastUpdatedAt = new Date().toISOString();
+      lastChangedSource = `blind-rate:${session_uid}`;
+      broadcastSseUpdate({ updated_sessions: 1 });
+      return {
+        content: [{ type: 'text', text: 'blind-rated' }],
+        structuredContent: getDashboardPayload(platform || 'all'),
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'qtc_export_blind_report',
+    {
+      title: '导出双盲真值校准与五维消融报告 JSON',
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => ({
+      content: [{ type: 'text', text: 'exported-blind' }],
+      structuredContent: exportBlindCalibrationJson(db, DATA_DIR),
+    })
   );
 
   const transport = new StdioServerTransport();

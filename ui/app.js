@@ -19,6 +19,9 @@ let activeCtxUid = null;
 let currentCtxData = null;
 let ctxOnlyQa = true;
 let ctxSearchKw = '';
+let ctxBlindHideScore = false;
+let currentBlindCursor = 0;
+let editingBlindUid = '';
 
 const PLATFORM_LABELS = {
   antigravity: 'Antigravity',
@@ -115,6 +118,8 @@ async function callBackend(action, payload = {}) {
       export: 'qtc_export_csv',
       context: 'qtc_get_session_context',
       'period-detail': 'qtc_get_period_detail',
+      'blind-rate': 'qtc_submit_blind_rating',
+      'export-blind': 'qtc_export_blind_report',
     };
     const res = await mcpApp.callServerTool({
       name: toolMap[action],
@@ -1209,8 +1214,8 @@ function renderSimpleDrawer(res, silentRefresh = false) {
       </div>
       <div class="d-stat">
         <div class="dl">完成质量</div>
-        <div class="dv">${s.Q_final} 分</div>
-        <div class="ds">${escapeHtml(s.q_tier_label)}</div>
+        <div class="dv">${ctxBlindHideScore ? '双盲隐藏' : `${s.Q_final} 分`}</div>
+        <div class="ds">${ctxBlindHideScore ? '打分后揭晓客观分' : escapeHtml(s.q_tier_label)}</div>
       </div>
     </div>
 
@@ -1287,6 +1292,240 @@ async function updateSimulator() {
   `;
 }
 
+const BLIND_TIERS = [
+  { tier: 1, score: 35, title: '1 · 失败叫停 (35)', desc: '未完成目标或方向错误弃用' },
+  { tier: 2, score: 55, title: '2 · 有瑕返工 (55)', desc: '存在明显遗漏或多次纠偏' },
+  { tier: 3, score: 72, title: '3 · 基本达标 (72)', desc: '完成核心需求，中规中矩' },
+  { tier: 4, score: 85, title: '4 · 优质完成 (85)', desc: '验证顺畅，直接采纳落地' },
+  { tier: 5, score: 95, title: '5 · 卓越闭环 (95)', desc: '一次高质量对齐，超出预期' },
+];
+
+function renderNStarCurveSvg(os) {
+  const svg = document.getElementById('nStarSvg');
+  if (!svg || !os?.renewal_curve?.length) return;
+  const pts = os.renewal_curve;
+  const W = 520, H = 220;
+  const pad = { l: 48, r: 16, t: 16, b: 30 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+  const dark = isDarkTheme();
+  const cBg = dark ? '#111318' : '#fafafa';
+  const cGrid = dark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.06)';
+  const cAxis = '#71717a';
+  const cQtc = dark ? '#60a5fa' : '#2563eb';
+  const cTok = dark ? '#a1a1aa' : '#71717a';
+  const cIrls = '#ef4444';
+  const cOpt = '#10b981';
+
+  const xs = pts.map((p) => p.N);
+  const ys = pts.flatMap((p) => [p.avg_tok_cost_u, p.avg_qtc_cost_u]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys) * 0.94, maxY = Math.min(Math.max(...ys), minY * 2.25);
+
+  const sx = (v) => pad.l + ((v - minX) / (maxX - minX)) * pw;
+  const sy = (v) => pad.t + ph - ((Math.min(maxY, Math.max(minY, v)) - minY) / Math.max(1e-6, maxY - minY)) * ph;
+
+  let out = `<rect x="0" y="0" width="${W}" height="${H}" fill="${cBg}" rx="6"/>`;
+  for (let i = 0; i <= 3; i++) {
+    const yv = minY + ((maxY - minY) * i) / 3;
+    const py = sy(yv);
+    out += `<line x1="${pad.l}" y1="${py}" x2="${pad.l + pw}" y2="${py}" stroke="${cGrid}"/>`;
+    out += `<text x="${pad.l - 6}" y="${py + 3}" text-anchor="end" fill="${cAxis}" font-size="10">${yv.toFixed(3)}U</text>`;
+  }
+  for (const nx of [15, 30, 48, 75, 110, 140]) {
+    if (nx >= minX && nx <= maxX) {
+      out += `<text x="${sx(nx)}" y="${H - 8}" text-anchor="middle" fill="${cAxis}" font-size="10">${nx}轮</text>`;
+    }
+  }
+
+  const polyTok = pts.map((p) => `${sx(p.N).toFixed(1)},${sy(p.avg_tok_cost_u).toFixed(1)}`).join(' ');
+  const polyQtc = pts.map((p) => `${sx(p.N).toFixed(1)},${sy(p.avg_qtc_cost_u).toFixed(1)}`).join(' ');
+  out += `<polyline points="${polyTok}" fill="none" stroke="${cTok}" stroke-width="1.5" stroke-dasharray="4 3"/>`;
+  out += `<polyline points="${polyQtc}" fill="none" stroke="${cQtc}" stroke-width="2.2"/>`;
+
+  // 标注理论联合最优解 N*_QTC 与独立在线 IRLS 生死线 N_50%
+  const xOpt = sx(os.n_star_qtc);
+  const xIrls = sx(os.irls_n_crit_50);
+  out += `<line x1="${xOpt}" y1="${pad.t}" x2="${xOpt}" y2="${pad.t + ph}" stroke="${cOpt}" stroke-width="1.8"/>`;
+  out += `<line x1="${xIrls}" y1="${pad.t}" x2="${xIrls}" y2="${pad.t + ph}" stroke="${cIrls}" stroke-width="1.6" stroke-dasharray="3 3"/>`;
+  out += `<text x="${xOpt - 4}" y="${pad.t + 12}" text-anchor="end" fill="${cOpt}" font-size="10.5" font-weight="600">理论 N*=${os.n_star_qtc}</text>`;
+  out += `<text x="${xIrls + 5}" y="${pad.t + 24}" text-anchor="start" fill="${cIrls}" font-size="10.5" font-weight="600">IRLS=${os.irls_n_crit_50}</text>`;
+  svg.innerHTML = out;
+}
+
+async function submitBlindScore(uid, tier, score) {
+  if (!uid) return;
+  const plat = document.getElementById('platformFilter')?.value || 'all';
+  editingBlindUid = '';
+  const updated = await callBackend('blind-rate', {
+    session_uid: uid,
+    blind_tier: tier,
+    blind_score: score,
+    platform: plat,
+  });
+  if (updated?.kpis) {
+    renderAll(updated);
+    showStatus(`已记录双盲评分: ${score} 分（系统客观分已在右侧对照表解锁）`, 2200);
+  }
+}
+
+function renderResearchTab(data) {
+  const rc = data.research_calibration;
+  if (!rc) return;
+  const os = rc.optimal_stopping || {};
+  const dbInfo = rc.double_blind || {};
+
+  const pill = document.getElementById('blindCountPill');
+  if (pill) pill.textContent = `${dbInfo.rated_count || 0}/${dbInfo.target_pool_size || 0}`;
+
+  const cardsEl = document.getElementById('nStarProofCards');
+  if (cardsEl) {
+    cardsEl.innerHTML = `
+      <div class="stat-card">
+        <div class="s-label">实测每步上下文膨胀 δ̄L</div>
+        <div class="s-val">${os.delta_l_trimmed_k} k/轮</div>
+        <div class="s-sub">基于 ${os.delta_transitions_count} 次真实连续步进</div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">实测切窗重置总成本 C_reset</div>
+        <div class="s-val">${os.c_reset_tok_u} U</div>
+        <div class="s-sub">含时间机会成本 C_QTC = ${os.c_reset_qtc_u} U</div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">理论闭合最优解 N*_QTC</div>
+        <div class="s-val">${os.n_star_qtc} 轮</div>
+        <div class="s-sub">纯 Token 成本极小点 N*_cost = ${os.n_star_cost} 轮</div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">独立在线 IRLS 生死线 N_50%</div>
+        <div class="s-val">${os.irls_n_crit_50} 轮</div>
+        <div class="s-sub">理论 vs 经验回归偏差仅 <strong>${os.agreement_error_pct}%</strong></div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">双盲校准 Spearman ρ</div>
+        <div class="s-val">${dbInfo.summary_stats?.spearman_rho !== null && dbInfo.summary_stats?.spearman_rho !== undefined ? dbInfo.summary_stats.spearman_rho : '待盲评'}</div>
+        <div class="s-sub">${dbInfo.rated_count >= 4 ? `p = ${dbInfo.summary_stats.p_value} (n=${dbInfo.rated_count})` : `已评 ${dbInfo.rated_count} 条（满 4 条解锁显著性）`}</div>
+      </div>
+    `;
+  }
+
+  renderNStarCurveSvg(os);
+
+  const tierBody = document.querySelector('#tierScheduleTable tbody');
+  if (tierBody) {
+    tierBody.innerHTML = (os.tier_schedule || []).map((t) => `
+      <tr>
+        <td><strong>${escapeHtml(t.tier)}</strong></td>
+        <td class="num">${t.delta_l_k}k</td>
+        <td class="num">${t.c_reset_u} U</td>
+        <td class="num">${t.n_star_cost} 轮</td>
+        <td class="num"><strong>${t.n_star_qtc} 轮</strong></td>
+        <td class="num"><strong>p* ≤ ${t.p_star}</strong></td>
+      </tr>
+    `).join('');
+  }
+
+  const progEl = document.getElementById('blindProgressText');
+  if (progEl) {
+    progEl.textContent = `（已盲评 ${dbInfo.rated_count || 0} / ${dbInfo.target_pool_size || 0} 条 · 剩余 ${dbInfo.unrated_count || 0} 条待评）`;
+  }
+
+  const queue = dbInfo.queue || [];
+  const unratedList = queue.filter((q) => !q.is_rated);
+  let targetItem = editingBlindUid ? queue.find((q) => q.session_uid === editingBlindUid) : null;
+  if (!targetItem && unratedList.length > 0) {
+    currentBlindCursor = ((currentBlindCursor % unratedList.length) + unratedList.length) % unratedList.length;
+    targetItem = unratedList[currentBlindCursor];
+  }
+
+  const stageEl = document.getElementById('blindRaterStage');
+  if (stageEl) {
+    if (!targetItem) {
+      stageEl.innerHTML = `<div style="text-align:center;padding:18px;color:var(--good);font-weight:600">已完成当前样本池全部 ${dbInfo.rated_count} 条双盲真值打分！可点击下方已评列表任意行重新修订，或导出 JSON 报告直接用于论文统计表。</div>`;
+    } else {
+      const dtStr = targetItem.ended_at ? new Date(targetItem.ended_at * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+      stageEl.innerHTML = `
+        <div class="blind-title-row">
+          <div>
+            <div class="blind-title">${escapeHtml(targetItem.display_name)} <span class="id-tag">#${escapeHtml(shortUid(targetItem.session_uid))}</span></div>
+            <div class="sub-line">
+              <span class="tag">${escapeHtml(PLATFORM_LABELS[targetItem.platform] || targetItem.platform)}</span>
+              <span class="mono" style="margin-left:6px">${escapeHtml(targetItem.primary_model)}</span>
+              ${dtStr ? `<span style="margin-left:8px">${escapeHtml(dtStr)}</span>` : ''}
+              <span style="margin-left:8px">${targetItem.root_turns} 轮${targetItem.sub_count ? ` (+${targetItem.sub_count} 子代理)` : ''} · ${targetItem.T_min}m · ${targetItem.C_units} U</span>
+              ${targetItem.cwd ? `<span style="margin-left:8px">${escapeHtml(targetItem.cwd)}</span>` : ''}
+            </div>
+          </div>
+          <button class="btn sm" data-open-ctx="${escapeHtml(targetItem.session_uid)}" data-blind-ctx="1">查看对话问答记录（盲评隐去分数）</button>
+        </div>
+        <div class="blind-prompt-box"><strong>任务首句记录：</strong>${escapeHtml(targetItem.prompt_preview || '（无首句摘要，可点击右上角查看完整问答记录）')}</div>
+        <div class="blind-tiers">
+          ${BLIND_TIERS.map((bt) => `
+            <button class="blind-tier-btn ${targetItem.blind_tier === bt.tier ? 'selected' : ''}" data-blind-uid="${escapeHtml(targetItem.session_uid)}" data-blind-tier="${bt.tier}" data-blind-score="${bt.score}">
+              <span class="bt-top">${escapeHtml(bt.title)}</span>
+              <span class="bt-sub">${escapeHtml(bt.desc)}</span>
+            </button>
+          `).join('')}
+        </div>
+        <div class="filter-row" style="justify-content:space-between">
+          <span style="font-size:11.5px;color:var(--fg-muted)">提示：停留在本页时可直接按键盘数字键 <strong>1 ~ 5</strong> 极速完成当前盲评并自动跳至下一条。</span>
+          <div class="filter-row">
+            <span style="font-size:12px;color:var(--fg-sec)">自定义百分制真值:</span>
+            <input type="number" id="customBlindScoreInp" class="q-inp" min="0" max="100" step="1" value="${targetItem.blind_score ?? 80}" />
+            <button class="btn sm primary" id="btnSubmitCustomBlind" data-blind-uid="${escapeHtml(targetItem.session_uid)}">提交真值</button>
+          </div>
+        </div>
+      `;
+
+      stageEl.querySelectorAll('.blind-tier-btn').forEach((b) => {
+        b.addEventListener('click', () => {
+          submitBlindScore(b.dataset.blindUid, Number(b.dataset.blindTier), Number(b.dataset.blindScore));
+        });
+      });
+      stageEl.querySelector('#btnSubmitCustomBlind')?.addEventListener('click', (ev) => {
+        const val = Math.max(0, Math.min(100, Number(document.getElementById('customBlindScoreInp')?.value || 80)));
+        const tr = val >= 90 ? 5 : val >= 80 ? 4 : val >= 66 ? 3 : val >= 48 ? 2 : 1;
+        submitBlindScore(ev.currentTarget.dataset.blindUid, tr, val);
+      });
+    }
+  }
+
+  const abBody = document.querySelector('#ablationTable tbody');
+  if (abBody) {
+    abBody.innerHTML = (dbInfo.ablation_table || []).map((r) => {
+      const hasStat = r.spearman_rho !== null && r.spearman_rho !== undefined;
+      const dCls = r.delta_rho < -0.02 ? 'text-bad' : '';
+      return `
+        <tr>
+          <td><strong>${escapeHtml(r.label)}</strong></td>
+          <td class="num"><strong>${hasStat ? r.spearman_rho : '—'}</strong></td>
+          <td class="num ${dCls}">${hasStat && r.key !== 'full' ? (r.delta_rho >= 0 ? `+${r.delta_rho}` : r.delta_rho) : '基准'}</td>
+          <td class="num">${hasStat ? r.pearson_r : '—'}</td>
+          <td class="num">${hasStat ? `${r.mae} 分` : '—'}</td>
+          <td class="num mono">${hasStat ? r.p_value : 'n < 4'}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  const revBody = document.querySelector('#blindRevealedTable tbody');
+  if (revBody) {
+    const ratedItems = queue.filter((q) => q.is_rated);
+    revBody.innerHTML = ratedItems.length
+      ? ratedItems.map((q) => {
+          const diff = Number(((q.revealed_q_objective ?? 62) - (q.blind_score ?? 62)).toFixed(1));
+          return `
+            <tr class="clickable-row" data-edit-blind="${escapeHtml(q.session_uid)}" title="点击重新修改此条真值评分">
+              <td><strong>${escapeHtml(q.display_name)}</strong> <span class="id-tag">#${escapeHtml(shortUid(q.session_uid))}</span></td>
+              <td class="num"><strong>${q.blind_score} 分</strong></td>
+              <td class="num">${q.revealed_q_objective} 分</td>
+              <td class="num ${Math.abs(diff) > 15 ? 'text-warn' : ''}">${diff >= 0 ? `+${diff}` : diff}</td>
+            </tr>
+          `;
+        }).join('')
+      : `<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);padding:18px">尚无已盲评记录，在上方卡片点击 1~5 即可开始校准</td></tr>`;
+  }
+}
+
 function renderAll(data) {
   if (!data?.kpis) return;
   currentData = data;
@@ -1298,6 +1537,7 @@ function renderAll(data) {
   buildCustomComparatorPool(data);
   renderCounterfactualTable(data);
   renderRegressionChart();
+  renderResearchTab(data);
 }
 
 function startRealtimeStreams() {
@@ -1340,7 +1580,14 @@ function bindEvents() {
     const ctxEl = ev.target.closest('[data-open-ctx]');
     if (ctxEl?.dataset.openCtx) {
       ev.stopPropagation();
+      ctxBlindHideScore = ctxEl.dataset.blindCtx === '1';
       openContextDrawer(ctxEl.dataset.openCtx, false);
+      return;
+    }
+    const editBlindEl = ev.target.closest('[data-edit-blind]');
+    if (editBlindEl?.dataset.editBlind) {
+      editingBlindUid = editBlindEl.dataset.editBlind;
+      if (currentData) renderResearchTab(currentData);
       return;
     }
     const copyEl = ev.target.closest('[data-copy-id]');
@@ -1374,7 +1621,38 @@ function bindEvents() {
     if (ev.target.id === 'ctxDrawerOverlay') closeContextDrawer();
   });
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && activeCtxUid) closeContextDrawer();
+    if (ev.key === 'Escape' && activeCtxUid) {
+      closeContextDrawer();
+      return;
+    }
+    // 在「科研校准」标签页且未聚焦输入框、未打开抽屉时，支持数字键 1~5 极速盲评
+    const ae = document.activeElement;
+    const isInput = ae && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA');
+    const resPanel = document.getElementById('tab-research');
+    if (!isInput && !activeCtxUid && resPanel?.classList.contains('active') && /^[1-5]$/.test(ev.key)) {
+      const btn = document.querySelector(`#blindRaterStage .blind-tier-btn[data-blind-tier="${ev.key}"]`);
+      if (btn) {
+        ev.preventDefault();
+        btn.click();
+      }
+    }
+  });
+
+  document.getElementById('btnBlindPrev')?.addEventListener('click', () => {
+    editingBlindUid = '';
+    currentBlindCursor--;
+    if (currentData) renderResearchTab(currentData);
+  });
+
+  document.getElementById('btnBlindNext')?.addEventListener('click', () => {
+    editingBlindUid = '';
+    currentBlindCursor++;
+    if (currentData) renderResearchTab(currentData);
+  });
+
+  document.getElementById('btnExportBlindJson')?.addEventListener('click', async () => {
+    const r = await callBackend('export-blind', {});
+    showStatus(`已导出科研验证报告: ${r.report_path} (含 ${r.rated_count} 条双盲真值)`, 3600);
   });
 
   document.querySelectorAll('.tabs .tab').forEach((btn) => {
@@ -1384,6 +1662,7 @@ function bindEvents() {
       btn.classList.add('active');
       document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add('active');
       if (btn.dataset.tab === 'regression') renderRegressionChart();
+      if (btn.dataset.tab === 'research' && currentData) renderResearchTab(currentData);
     });
   });
 
@@ -1506,7 +1785,7 @@ async function boot() {
   }
 
   try {
-    mcpApp = new App({ name: 'QTC Observatory', version: '1.9.0' }, {});
+    mcpApp = new App({ name: 'QTC Observatory', version: '2.0.0' }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent?.kpis) renderAll(result.structuredContent);
     };
